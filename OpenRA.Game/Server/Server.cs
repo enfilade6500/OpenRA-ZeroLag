@@ -146,13 +146,6 @@ namespace OpenRA.Server
 		// Multiplayer games: the server decides which frame each client's orders are applied on (see FrameScheduler)
 		FrameScheduler frameScheduler;
 
-		// Sync reports waiting to be relayed with the next frame close (see ReceiveOrders), and when the first arrived
-		readonly List<(int From, byte[] FrameData)> pendingRelays = new();
-		long oldestPendingRelay;
-
-		// Relays waiting for a frame close go out at the latest this long (ms) after the first of them arrived, in
-		// case frames have stopped closing (the game has ended, or is paused)
-		const int MaxRelayHoldMs = 100;
 		GameSpeedAnnouncer speedAnnouncer;
 		readonly HashSet<int> quietPlayers = new();
 
@@ -210,10 +203,6 @@ namespace OpenRA.Server
 
 		public void EndGame()
 		{
-			// A desync whose other reports never came (the game ended first) is still worth naming with what arrived
-			if (outOfSyncFrame >= 0)
-				ReportOutOfSync("game ended");
-
 			foreach (var t in serverTraits.WithInterface<IEndGame>())
 				t.GameEnded(this);
 
@@ -393,10 +382,6 @@ namespace OpenRA.Server
 					{
 						var timeout = frameScheduler != null && State == ServerState.GameStarted
 							? frameScheduler.MillisecondsUntilNextAction(Game.RunTime).Clamp(0, 1000) : 1000;
-
-						// Sync reports waiting for a frame close must not wait longer than their hold (see CloseDueFrames)
-						if (pendingRelays.Count > 0)
-							timeout = Math.Min(timeout, (int)Math.Max(0, MaxRelayHoldMs - (Game.RunTime - oldestPendingRelay)));
 
 						if (events.TryTake(out var e, timeout))
 						{
@@ -885,40 +870,252 @@ namespace OpenRA.Server
 			}
 		}
 
-		// The first frame whose sync hashes disagreed, or -1 while the game is in sync. The stock server stops here: it logs
-		// a line for this frame and every frame after it, and destroys the replay. The replay is the one thing that can show
-		// what diverged, so ZeroLag keeps recording, says once which client's game differs from the others', and stays quiet
-		// about the frames that follow (everything disagrees from here on).
-		int outOfSyncFrame = -1;
-		bool outOfSyncReported;
+		// Every client sends a hash of its world every net frame. The stock server compares them as they arrive, and on
+		// the first disagreement logs a line (and one for every frame after it), destroys the replay, and leaves every
+		// client to end its own game when the odd hash reaches it. The replay is the one record of what diverged, and
+		// one client's modified game need not end everyone else's.
+		//
+		// With the dynamic netcode the hashes are not needed for the game to advance (only orders are), so they are held
+		// per frame until every connected client has reported the frame, or the frame is stale. Then: all agree, relay
+		// and record them; a strict majority agrees, drop the others before the majority's hashes go out (their game has
+		// diverged; the rest play on); no majority (two clients, or a tie), relay everything, which ends the game for
+		// everyone as before, with the replay kept. One log line per event, and the players are told.
+		sealed class SyncFrame
+		{
+			public readonly List<(int Client, byte[] Packet)> Reports = new();
 
-		/// <summary>Every sync packet received for outOfSyncFrame, in arrival order: who reported which hash.</summary>
-		readonly List<(int Client, byte[] Packet)> outOfSyncPackets = new();
+			/// <summary>The packet the frame was resolved to, for reports that arrive after that; null until then.</summary>
+			public byte[] Agreed;
+			public bool Resolved;
+		}
+
+		readonly Dictionary<int, SyncFrame> syncFrames = new();
+		int newestSyncFrame = -1;
 
 		/// <summary>
-		/// A hash for the bad frame can arrive well after the first disagreement (a client several frames behind), so the
-		/// report waits until every client has reported that frame, or until a client is this many frames past it.
+		/// A frame nobody has completed in this many frames (12 s) is resolved with the reports it has: a strict majority of
+		/// the connected clients decides it, otherwise it is relayed to nobody, and the next complete frame will tell.
 		/// </summary>
-		const int OutOfSyncReportDelayFrames = 50;
+		const int StaleSyncFrames = 100;
 
-		void OutOfSync(int frame, List<int> agreeingClients, byte[] agreedPacket, int client, byte[] packet)
+		/// <summary>Set once a desync could not be resolved (no majority): the game has ended for everyone, nothing further is compared.</summary>
+		bool syncGivenUp;
+
+		void HoldSyncReport(int client, int frame, byte[] packet)
 		{
-			outOfSyncFrame = frame;
-			foreach (var c in agreeingClients)
-				outOfSyncPackets.Add((c, agreedPacket));
-			outOfSyncPackets.Add((client, packet));
-			Log.Write("server", $"Out of sync at frame {frame}: {agreeingClients.Select(ClientName).JoinWith(", ")} reported hash {SyncHashText(agreedPacket)}, " +
-				$"{ClientName(client)} reported {SyncHashText(packet)}. The replay keeps recording.");
-			ReportOutOfSyncIfComplete();
+			if (frame > newestSyncFrame)
+				newestSyncFrame = frame;
+
+			if (syncGivenUp)
+				return;
+
+			if (!syncFrames.TryGetValue(frame, out var sf))
+				syncFrames.Add(frame, sf = new SyncFrame());
+
+			if (sf.Resolved)
+			{
+				// A late report, after the frame was resolved and its hashes relayed: agree and it goes out too,
+				// disagree and this client is on its own against a frame everyone else has already compared
+				if (sf.Agreed == null)
+					return;
+
+				if (sf.Agreed.AsSpan().SequenceEqual(packet))
+				{
+					RelaySyncReport(client, frame, packet);
+					recorder?.ReceiveFrame(client, frame, packet);
+				}
+				else
+					Quarantine(frame, new List<int> { client }, packet, sf.Agreed, Conns.Count(c => c.Validated) - 1);
+
+				return;
+			}
+
+			sf.Reports.Add((client, packet));
+			if (sf.Reports.Select(r => r.Client).Distinct().Count() >= Conns.Count(c => c.Validated))
+				ResolveSyncFrame(frame, sf, "complete");
 		}
 
-		void ReportOutOfSyncIfComplete()
+		/// <summary>Called at every frame close: resolves the held frames that are complete (a client left) or stale.</summary>
+		void ResolveSyncFrames()
 		{
-			if (!outOfSyncReported && outOfSyncPackets.Select(p => p.Client).Distinct().Count() >= Conns.Count(c => c.Validated))
-				ReportOutOfSync("all clients reported");
+			if (syncFrames.Count == 0 || syncGivenUp)
+				return;
+
+			var connected = Conns.Count(c => c.Validated);
+			foreach (var (frame, sf) in syncFrames.ToList())
+			{
+				if (sf.Resolved || syncGivenUp)
+					continue;
+
+				if (sf.Reports.Select(r => r.Client).Distinct().Count() >= connected)
+					ResolveSyncFrame(frame, sf, "complete");
+				else if (newestSyncFrame - frame >= StaleSyncFrames)
+					ResolveSyncFrame(frame, sf, "stale");
+			}
 		}
 
-		string ClientName(int client) => LobbyInfo.ClientWithIndex(client)?.Name ?? $"client {client}";
+		void ResolveSyncFrame(int frame, SyncFrame sf, string why)
+		{
+			// A frame's reports go to every connection at once: one write each
+			var held = Conns.ToList();
+			foreach (var c in held)
+				c.HoldSends();
+
+			try
+			{
+				ResolveSyncFrameInner(frame, sf, why);
+			}
+			finally
+			{
+				foreach (var c in held)
+					c.ReleaseSends();
+			}
+		}
+
+		void ResolveSyncFrameInner(int frame, SyncFrame sf, string why)
+		{
+			sf.Resolved = true;
+
+			// Only the clients still in the game have a say: one that left, or was dropped for an earlier frame, may
+			// have reported this one before it went
+			var connectedClients = Conns.Where(c => c.Validated).Select(c => c.PlayerIndex).ToHashSet();
+			var connected = connectedClients.Count;
+			sf.Reports.RemoveAll(r => !connectedClients.Contains(r.Client));
+			if (sf.Reports.Count == 0)
+				return;
+
+			var groups = sf.Reports
+				.GroupBy(r => SyncHashText(r.Packet))
+				.Select(g => (Packet: g.First().Packet, Clients: g.Select(r => r.Client).Distinct().OrderBy(c => c).ToList()))
+				.OrderByDescending(g => g.Clients.Count)
+				.ThenBy(g => g.Clients[0])
+				.ToList();
+
+			if (groups.Count == 1)
+			{
+				// The normal case: everyone agrees (or, stale, everyone who reported does and they are a majority)
+				if (why == "stale" && groups[0].Clients.Count * 2 <= connected)
+					return;
+
+				sf.Agreed = groups[0].Packet;
+				ApplyDefeatState(frame, sf.Agreed);
+				foreach (var (client, packet) in sf.Reports)
+				{
+					RelaySyncReport(client, frame, packet);
+					recorder?.ReceiveFrame(client, frame, packet);
+				}
+
+				return;
+			}
+
+			var described = groups.Select(g => $"hash {SyncHashText(g.Packet)} from {g.Clients.Select(ClientName).JoinWith(", ")}").JoinWith("; ");
+			if (groups[0].Clients.Count * 2 > connected)
+			{
+				// A strict majority of the connected clients: the rest have diverged from the game and leave it
+				var odd = groups.Skip(1).SelectMany(g => g.Clients).ToList();
+				Log.Write("server", $"Out of sync at frame {frame} ({GameTime(frame)}, {why}): {described}. " +
+					$"Dropped {odd.Select(ClientName).JoinWith(", ")}; the game continues for the other {groups[0].Clients.Count}.");
+				Quarantine(frame, odd, null, groups[0].Packet, groups[0].Clients.Count);
+
+				sf.Agreed = groups[0].Packet;
+				ApplyDefeatState(frame, sf.Agreed);
+				foreach (var (client, packet) in sf.Reports)
+				{
+					if (!odd.Contains(client))
+					{
+						RelaySyncReport(client, frame, packet);
+						recorder?.ReceiveFrame(client, frame, packet);
+					}
+				}
+
+				return;
+			}
+
+			if (why == "stale")
+			{
+				// Disagreement, and not enough reports to say who is right: relay nothing for this frame; the next
+				// complete one decides, or the game ends when the silent clients are gone and the rest disagree
+				Log.Write("server", $"Out of sync at frame {frame} ({GameTime(frame)}, {why}): {described}. " +
+					$"Only {sf.Reports.Count} of {connected} clients reported it; waiting for a frame that decides.");
+				return;
+			}
+
+			// Two clients, or a tie: nobody can say whose game is right. As the stock server: everyone gets every hash and
+			// ends their game, but the replay is kept (it plays to this frame and pauses), and the players are told who.
+			syncGivenUp = true;
+			Log.Write("server", $"Out of sync at frame {frame} ({GameTime(frame)}): {described}. " +
+				"No majority, so nobody can say whose game is right: everyone has been told and the game ends. The replay is kept.");
+			ApplyDefeatState(frame, groups[0].Packet);
+			foreach (var (client, packet) in sf.Reports)
+			{
+				RelaySyncReport(client, frame, packet);
+				recorder?.ReceiveFrame(client, frame, packet);
+			}
+
+			var sides = groups.Select(g => g.Clients.Select(ClientName).ToList()).ToList();
+			SendMessage(sides.All(side => side.Count == 1)
+				? $"Out of sync at {GameTime(frame)}: {sides.Select(side => side[0] + "'s").JoinWith(" and ")} games disagree."
+				: $"Out of sync at {GameTime(frame)}: the games of {sides.Select(side => side.JoinWith(" and ")).JoinWith(" disagree with those of ")}.");
+		}
+
+		/// <summary>
+		/// Drops the clients whose game has diverged from the majority's, telling them and the rest. Their hashes for this
+		/// frame are relayed to nobody and not recorded, so the others' games, and the replay, go on.
+		/// </summary>
+		void Quarantine(int frame, List<int> odd, byte[] oddPacket, byte[] agreedPacket, int others)
+		{
+			if (oddPacket != null)
+				Log.Write("server", $"Out of sync at frame {frame} ({GameTime(frame)}, late): {ClientName(odd[0])} reported hash {SyncHashText(oddPacket)} " +
+					$"against {SyncHashText(agreedPacket)} from the other {others}. Dropped {ClientName(odd[0])}.");
+
+			var names = odd.Select(ClientName).ToList();
+			foreach (var client in odd)
+			{
+				var conn = Conns.FirstOrDefault(c => c.PlayerIndex == client);
+				if (conn == null)
+					continue;
+
+				SendOrderTo(conn, "ServerError", $"Your game went out of sync with the other {others} at {GameTime(frame)} and was disconnected; they play on.");
+				DropClient(conn);
+
+				// Its reports for later frames, already held, would otherwise be compared against the others'
+				foreach (var held in syncFrames.Values)
+					if (!held.Resolved)
+						held.Reports.RemoveAll(r => r.Client == client);
+			}
+
+			SendMessage(names.Count == 1
+				? $"{names[0]}'s game went out of sync with everyone else's at {GameTime(frame)}; {names[0]} has been disconnected and the game continues."
+				: $"The games of {names.JoinWith(", ")} went out of sync with everyone else's at {GameTime(frame)}; they have been disconnected and the game continues.");
+		}
+
+		void RelaySyncReport(int from, int frame, byte[] packet)
+		{
+			var frameData = CreateFrame(from, frame, packet);
+			foreach (var c in Conns)
+				if (c.PlayerIndex != from && c.Validated)
+					DispatchFrameToClient(c, from, frameData);
+		}
+
+		string GameTime(int frame)
+		{
+			var ms = (long)frame * (frameScheduler?.FrameMs ?? 120);
+			return $"{ms / 60000}:{ms / 1000 % 60:D2}";
+		}
+
+		/// <summary>Names outlive the lobby entry, which goes when a client is dropped and is still wanted in the lines about it.</summary>
+		readonly Dictionary<int, string> clientNames = new();
+
+		string ClientName(int client)
+		{
+			var name = LobbyInfo.ClientWithIndex(client)?.Name;
+			if (name != null)
+				clientNames[client] = name;
+			else if (!clientNames.TryGetValue(client, out name))
+				name = $"client {client}";
+
+			return name;
+		}
 
 		static string SyncHashText(byte[] packet)
 		{
@@ -928,94 +1125,52 @@ namespace OpenRA.Server
 			return defeat == 0 ? text : $"{text} (defeat state {defeat:X})";
 		}
 
-		/// <summary>
-		/// Names the odd one out for the first disagreeing frame, in the log and to the players. With three or more reports
-		/// the hash most clients agree on is taken as the game, and the others as having diverged from it; with two, nobody
-		/// can say which is right, so both are named.
-		/// </summary>
-		void ReportOutOfSync(string reason)
-		{
-			if (outOfSyncReported)
-				return;
-
-			outOfSyncReported = true;
-			var groups = outOfSyncPackets
-				.GroupBy(p => SyncHashText(p.Packet))
-				.Select(g => (Hash: g.Key, Clients: g.Select(p => p.Client).Distinct().OrderBy(c => c).ToList()))
-				.OrderByDescending(g => g.Clients.Count)
-				.ThenBy(g => g.Clients[0])
-				.ToList();
-
-			Log.Write("server", $"Out of sync at frame {outOfSyncFrame} ({reason}): " +
-				groups.Select(g => $"hash {g.Hash} from {g.Clients.Select(ClientName).JoinWith(", ")}").JoinWith("; ") + ".");
-
-			string message;
-			if (groups.Count >= 2 && groups[0].Clients.Count > groups[1].Clients.Count)
-			{
-				// A clear majority: the rest diverged from it
-				var odd = groups.Skip(1).SelectMany(g => g.Clients).Select(ClientName).ToList();
-				message = odd.Count == 1
-					? $"Out of sync at frame {outOfSyncFrame}: {odd[0]}'s game differs from the other {groups[0].Clients.Count}."
-					: $"Out of sync at frame {outOfSyncFrame}: the games of {odd.JoinWith(", ")} differ from the other {groups[0].Clients.Count}.";
-			}
-			else
-			{
-				// Two clients, or a tie: nobody can say whose game is right
-				var sides = groups.Select(g => g.Clients.Select(ClientName).ToList()).ToList();
-				message = sides.All(side => side.Count == 1)
-					? $"Out of sync at frame {outOfSyncFrame}: {sides.Select(side => side[0] + "'s").JoinWith(" and ")} games disagree."
-					: $"Out of sync at frame {outOfSyncFrame}: the games of {sides.Select(side => side.JoinWith(" and ")).JoinWith(" disagree with those of ")}.";
-			}
-
-			SendMessage(message);
-		}
-
-		/// <summary>Per frame, the first hash reported and every client that has reported it so far.</summary>
+		// The stock path (Server.Netcode=classic), where hashes are relayed as they arrive: the first disagreement is
+		// logged once, naming the clients, and the replay is kept; nothing can be dropped in time.
 		readonly Dictionary<int, (byte[] Packet, List<int> Clients)> syncForFrame = new();
 		int lastDefeatStateFrame;
 		ulong lastDefeatState;
+		bool classicOutOfSync;
 
 		void HandleSyncOrder(int frame, byte[] packet, int from)
 		{
-			if (outOfSyncFrame >= 0)
-			{
-				// Already out of sync: only the first bad frame is still of interest, to name who diverged
-				if (frame == outOfSyncFrame)
-				{
-					outOfSyncPackets.Add((from, packet));
-					ReportOutOfSyncIfComplete();
-				}
-				else if (frame >= outOfSyncFrame + OutOfSyncReportDelayFrames && !outOfSyncReported)
-					ReportOutOfSync(outOfSyncPackets.Select(p => p.Client).Distinct().Count() + " of " + Conns.Count(c => c.Validated) + " clients reported");
-
+			if (classicOutOfSync)
 				return;
-			}
 
 			if (syncForFrame.TryGetValue(frame, out var existingSync))
 			{
 				if (existingSync.Packet.AsSpan().SequenceEqual(packet))
 					existingSync.Clients.Add(from);
 				else
-					OutOfSync(frame, existingSync.Clients, existingSync.Packet, from, packet);
+				{
+					classicOutOfSync = true;
+					Log.Write("server", $"Out of sync at frame {frame} ({GameTime(frame)}): hash {SyncHashText(existingSync.Packet)} from " +
+						$"{existingSync.Clients.Select(ClientName).JoinWith(", ")}; hash {SyncHashText(packet)} from {ClientName(from)}. The replay is kept.");
+					SendMessage(existingSync.Clients.Count > 1
+						? $"Out of sync at {GameTime(frame)}: {ClientName(from)}'s game differs from the other {existingSync.Clients.Count}."
+						: $"Out of sync at {GameTime(frame)}: {ClientName(existingSync.Clients[0])}'s and {ClientName(from)}'s games disagree.");
+				}
 			}
 			else
 			{
-				// Update player losses based on the new defeat state.
-				// Do this once for the first player, the check above
-				// guarantees a desync if any other player disagrees.
-				var playerDefeatState = BitConverter.ToUInt64(packet, 1 + 4);
-				if (frame > lastDefeatStateFrame && lastDefeatState != playerDefeatState)
-				{
-					var newDefeats = playerDefeatState & ~lastDefeatState;
-					for (var i = 0; i < worldPlayers.Count; i++)
-						if ((newDefeats & (1UL << i)) != 0)
-							SetPlayerDefeat(i);
-
-					lastDefeatState = playerDefeatState;
-					lastDefeatStateFrame = frame;
-				}
-
+				ApplyDefeatState(frame, packet);
 				syncForFrame.Add(frame, (packet, new List<int> { from }));
+			}
+		}
+
+		/// <summary>Update player losses from a frame's agreed defeat state (once per frame, from the first or majority report).</summary>
+		void ApplyDefeatState(int frame, byte[] packet)
+		{
+			var playerDefeatState = BitConverter.ToUInt64(packet, 1 + 4);
+			if (frame > lastDefeatStateFrame && lastDefeatState != playerDefeatState)
+			{
+				var newDefeats = playerDefeatState & ~lastDefeatState;
+				for (var i = 0; i < worldPlayers.Count; i++)
+					if ((newDefeats & (1UL << i)) != 0)
+						SetPlayerDefeat(i);
+
+				lastDefeatState = playerDefeatState;
+				lastDefeatStateFrame = frame;
 			}
 		}
 
@@ -1103,14 +1258,15 @@ namespace OpenRA.Server
 						return;
 					}
 
-					// Every client sends a sync report every net frame, and relaying each one to every other client
-					// the moment it arrives costs N*N writes per frame. They are only compared once a client holds all
-					// of them, so they go out with the next frame close instead, in the same write as the frame.
-					// The replay still records the arrival now.
-					RecordOrder(frame, data, conn.PlayerIndex);
-					if (pendingRelays.Count == 0)
-						oldestPendingRelay = Game.RunTime;
-					pendingRelays.Add((conn.PlayerIndex, CreateFrame(conn.PlayerIndex, frame, data)));
+					// Every client sends a sync report every net frame. The game does not need them to advance, so they
+					// are held until everyone has reported the frame and compared then (see HoldSyncReport): one
+					// client's diverged game is dropped before its hash can end anyone else's, and relaying all of a
+					// frame's reports at once costs one write per connection instead of N*N.
+					if (data.Length == Order.SyncHashOrderLength)
+						HoldSyncReport(conn.PlayerIndex, frame, data);
+					else
+						Log.Write("server", $"Dropped sync order with length {data.Length} from client {conn.PlayerIndex}. Expected length {Order.SyncHashOrderLength}.");
+
 					GameSave?.DispatchOrders(conn, frame, data);
 					return;
 				}
@@ -1134,30 +1290,13 @@ namespace OpenRA.Server
 			GameSave?.DispatchOrders(conn, frame, data);
 		}
 
-		void FlushPendingRelays()
-		{
-			if (pendingRelays.Count == 0)
-				return;
-
-			var conns = Conns.ToList();
-			foreach (var (from, frameData) in pendingRelays)
-				foreach (var c in conns)
-					if (c.PlayerIndex != from && c.Validated)
-						DispatchFrameToClient(c, from, frameData);
-
-			pendingRelays.Clear();
-		}
-
 		void CloseDueFrames()
 		{
 			if (frameScheduler == null || State != ServerState.GameStarted)
 				return;
 
-			var closedAny = false;
 			while (frameScheduler.TryCloseFrame(Game.RunTime, out var frame, out var contents))
 			{
-				closedAny = true;
-
 				// Every client gets one packet per other client plus an ack: hold the sends so that each
 				// connection writes them all at once instead of waking its send thread for each one
 				var held = Conns.ToList();
@@ -1166,7 +1305,7 @@ namespace OpenRA.Server
 
 				try
 				{
-					FlushPendingRelays();
+					ResolveSyncFrames();
 					foreach (var (client, data, packetCount) in contents)
 					{
 						// The client may have been dropped while this frame was being sent
@@ -1190,22 +1329,6 @@ namespace OpenRA.Server
 				}
 			}
 
-			if (!closedAny && pendingRelays.Count > 0 && Game.RunTime - oldestPendingRelay > MaxRelayHoldMs)
-			{
-				var held = Conns.ToList();
-				foreach (var c in held)
-					c.HoldSends();
-
-				try
-				{
-					FlushPendingRelays();
-				}
-				finally
-				{
-					foreach (var c in held)
-						c.ReleaseSends();
-				}
-			}
 		}
 
 		void InterpretServerOrders(Connection conn, byte[] data)
@@ -2240,7 +2363,6 @@ namespace OpenRA.Server
 						: $"{(minGameSpeed > 0 ? $"{minGameSpeed}%" : "none")} ({players} players{(lobbyMinSpeed.HasValue ? ", set by the admin" : "")})";
 					Log.Write("server", $"Minimum game speed for this game: {floorNote}.");
 
-					pendingRelays.Clear();
 					frameScheduler = new FrameScheduler(gameSpeed.Timestep, LobbyInfo.GlobalSettings.NetFrameInterval,
 						firstFrame + OrderLatency, validConns.Select(c => c.PlayerIndex), Settings.MaxPlayerLag,
 						DescribeClient, message => Log.Write("server", message), spectators, minGameSpeed,

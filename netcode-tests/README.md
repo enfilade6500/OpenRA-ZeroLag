@@ -45,8 +45,10 @@ Wi-Fi hiccup, looks like to the game). Byte order is always preserved, like TCP.
 | chaos | every player has a different problem, 600 APM |
 | leave | p4 quits mid-game; a 5th client never readies and is kicked at start |
 | rogue | a 5th client sends a frame-stamped order packet from the lobby (the release client crashes on receiving one); the server must drop it and relay nothing |
-| desync | p4's game diverges at net frame 200 (a wrong world hash from then on); the server must name p4 once, to the log and the players, and keep recording the replay |
-| desync2 | the same with two players: no majority, so the server names both |
+| desync | p4's game diverges at net frame 200 (a wrong world hash from then on); the server must drop p4 with a message before its hash reaches anyone, tell the other three, who play on in sync, and keep recording the replay |
+| desync2 | the same with two players: no majority, so both get every hash and end their game as on a stock server, and both are named |
+| desynclate, synclate | p4's hashes reach the server 15 s after its orders (frames resolved without them): dropped alone when they are wrong, relayed when they are right |
+| desyncburst | as desync, but p4's hashes arrive several frames per write, so its reports for the frames after the bad one are already held when it is dropped |
 | holetrain, decline, lossload, outage8, deadlink, plateau, floorreturn | patterns measured in real games (see NETCODE.md, v1.1) |
 | melo | the 14-player game from v1.1's first day: p4's PC fine, then ~60% for two minutes, then ~85%, then fine (run 420s) |
 | wander | a PC whose ceiling wanders between ~66% and ~92% for eight minutes (run 480s) |

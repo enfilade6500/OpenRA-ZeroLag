@@ -31,6 +31,9 @@ namespace NetHarness
 		/// <summary>From this net frame on, reports a wrong world hash (a diverged game).</summary>
 		public int WrongHashFromFrame = int.MaxValue;
 
+		/// <summary>Its sync packets reach the server this long after its orders.</summary>
+		public double SyncDelayMs;
+
 		/// <summary>Expected to be kicked during the game (by the vote script).</summary>
 		public bool ExpectKick;
 	}
@@ -107,18 +110,44 @@ namespace NetHarness
 				return new() { Good("p1"), Good("p2"), Good("p3"), Good("p4"), rogue };
 			}),
 
-			["desync"] = ("p4's game diverges at net frame 200 (it reports a wrong hash from then on); the server must name p4 once, to the log and the players, and keep recording the replay", () =>
+			["desync"] = ("p4's game diverges at net frame 200 (it reports a wrong hash from then on); the server must drop p4 with a message before its hash reaches anyone, tell the other three, who play on in sync, and keep recording the replay", () =>
 			{
 				var p4 = Good("p4");
 				p4.WrongHashFromFrame = 200;
+				p4.ExpectKick = true;
 				return new() { Good("p1"), Good("p2"), Good("p3"), p4 };
 			}),
 
-			["desync2"] = ("a two-player game where p2 diverges at net frame 200: with two reports nobody can say whose game is right, so the server names both", () =>
+			["desync2"] = ("a two-player game where p2 diverges at net frame 200: no majority, so both get every hash and end their game as on a stock server, and both are named", () =>
 			{
 				var p2 = Good("p2");
 				p2.WrongHashFromFrame = 200;
 				return new() { Good("p1"), p2 };
+			}),
+
+			["desynclate"] = ("p4's hashes reach the server 15 s after its orders, so every frame is resolved without them (stale, 3 of 4); p4's game diverges at net frame 200, and its wrong hash, arriving after the frame was resolved, must still get it dropped alone (run 60s)", () =>
+			{
+				var p4 = Good("p4");
+				p4.WrongHashFromFrame = 200;
+				p4.ExpectKick = true;
+				p4.SyncDelayMs = 15000;
+				return new() { Good("p1"), Good("p2"), Good("p3"), p4 };
+			}),
+
+			["desyncburst"] = ("as desync, but p4's hashes reach the server in bursts (600 ms late, several frames per write), so when frame 200 is resolved its reports for the frames after it are already held: those must go with it, not be compared against the survivors'", () =>
+			{
+				var p4 = Good("p4");
+				p4.WrongHashFromFrame = 200;
+				p4.ExpectKick = true;
+				p4.SyncDelayMs = 600;
+				return new() { Good("p1"), Good("p2"), Good("p3"), p4 };
+			}),
+
+			["synclate"] = ("p4's hashes reach the server 15 s after its orders but agree: the frames are resolved without them (stale, 3 of 4) and p4's late reports must be relayed, not punished (run 60s)", () =>
+			{
+				var p4 = Good("p4");
+				p4.SyncDelayMs = 15000;
+				return new() { Good("p1"), Good("p2"), Good("p3"), p4 };
 			}),
 
 			["chaos"] = ("every player has a different problem: slow link, lossy link, CPU hitches, 600 APM", () =>
@@ -378,7 +407,7 @@ namespace NetHarness
 				var s = specs[i];
 				var proxy = new DelayProxy(server, s.Up, s.Down, seed * 100 + i);
 				proxies.Add(proxy);
-				var c = new FakeClient(s.Name, s.Cpu, seed * 1000 + i, specs.Count(x => !x.NeverReady), ordersPerSecond) { NeverReady = s.NeverReady, RogueLobbyPacket = s.RogueInLobby, ExpectedTotalClients = specs.Count, Spectator = s.Spectator, ExpectKick = s.ExpectKick, WrongHashFromFrame = s.WrongHashFromFrame };
+				var c = new FakeClient(s.Name, s.Cpu, seed * 1000 + i, specs.Count(x => !x.NeverReady), ordersPerSecond) { NeverReady = s.NeverReady, RogueLobbyPacket = s.RogueInLobby, ExpectedTotalClients = specs.Count, Spectator = s.Spectator, ExpectKick = s.ExpectKick, WrongHashFromFrame = s.WrongHashFromFrame, SyncDelayMs = s.SyncDelayMs };
 				c.Recording = record == "all" || (record == "first" && i == 0);
 				c.Metrics.Link = $"up {s.Up} / down {s.Down}";
 				clients.Add(c);
@@ -621,21 +650,39 @@ namespace NetHarness
 					extraChecks.Add("lobby options: " + string.Join(", ", options.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value.Value}")));
 			}
 
-			// A desync scenario: the server must say once who diverged, in a line every client receives, and the good
-			// clients must have seen the diverged client's hashes disagree from the frame it went wrong
+			// A desync scenario. With a majority (3+ clients): the diverged client is dropped with a message and never sees
+			// anyone disagree, the others never see a disagreeing hash, keep going, and get one line naming it. Without one
+			// (2 clients): both see the disagreement and one line naming both, as on a stock server.
 			if (FakeClient.ExpectDesync)
 			{
 				var diverged = specs.Where(x => x.WrongHashFromFrame != int.MaxValue).Select(x => x.Name).ToList();
+				var bad = all.Where(c => diverged.Contains(c.Metrics.Name)).ToList();
 				var good = all.Where(c => !diverged.Contains(c.Metrics.Name)).ToList();
-				var lines = all.Select(c => c.ServerMessages.Select(m => m.Text).Where(t => t.StartsWith("Out of sync at frame", StringComparison.Ordinal)).ToList()).ToList();
-				var first = lines.FirstOrDefault(l => l.Count > 0)?.FirstOrDefault();
-				var detail = first == null ? "the server never said who" : first;
-				var ok = first != null && diverged.All(d => first.Contains(d, StringComparison.Ordinal)) && lines.All(l => l.Count == 1)
-					&& good.All(c => c.Metrics.Desyncs > 0);
+				var lines = good.Select(c => c.ServerMessages.Select(m => m.Text).Where(t => t.Contains("out of sync", StringComparison.OrdinalIgnoreCase) && !t.StartsWith("error:", StringComparison.Ordinal)).ToList()).ToList();
+				var first = lines.FirstOrDefault(l => l.Count > 0)?.FirstOrDefault() ?? "the server never said who";
+				bool ok;
+				string detail;
+				if (all.Count >= 3)
+				{
+					var minAfter = good.Min(x => x.Metrics.FramesProcessed) - bad.Max(x => x.Metrics.FramesProcessed);
+					var errors = bad.Select(b => b.ServerMessages.Select(m => m.Text).FirstOrDefault(t => t.StartsWith("error:", StringComparison.Ordinal)) ?? "no message").ToList();
+					ok = bad.All(b => b.Closed && b.GotServerError)
+						&& good.All(c => c.Metrics.Desyncs == 0)
+						&& minAfter > 50
+						&& lines.All(l => l.Count == 1 && diverged.All(d => l[0].Contains(d, StringComparison.Ordinal)) && l[0].Contains("continues", StringComparison.Ordinal));
+					detail = $"{string.Join(", ", diverged)} dropped={(bad.All(b => b.Closed && b.GotServerError) ? "yes" : "NO")} told \"{string.Join("|", errors)}\"; "
+						+ $"the others kept going for {minAfter} more frames and saw {string.Join("/", good.Select(c => c.Metrics.Desyncs))} disagreeing frames; "
+						+ $"server lines per survivor: {string.Join("/", lines.Select(l => l.Count))}: \"{first}\"";
+				}
+				else
+				{
+					ok = all.All(c => c.Metrics.Desyncs > 0) && lines.All(l => l.Count == 1 && all.All(c => l[0].Contains(c.Metrics.Name, StringComparison.Ordinal)));
+					detail = $"disagreeing frames seen: {string.Join("/", all.Select(c => c.Metrics.Desyncs))}; server lines per client: {string.Join("/", lines.Select(l => l.Count))}: \"{first}\"";
+				}
+
 				if (!ok)
 					result.LockstepOk = false;
-				extraChecks.Add((ok ? "DESYNC NAMED: " : "DESYNC FAIL: ") + detail
-					+ $" (server lines per client: {string.Join("/", lines.Select(l => l.Count))}; disagreeing frames seen by the good clients: {string.Join("/", good.Select(c => c.Metrics.Desyncs))})");
+				extraChecks.Add((ok ? "DESYNC HANDLED: " : "DESYNC FAIL: ") + detail);
 			}
 
 			result.ExtraChecks = extraChecks;

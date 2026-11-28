@@ -553,6 +553,21 @@ def digest(path, include_ips=False, chat_limit=None):
         }
         add_event(f, "desync", ", ".join(out["game"]["desync"]["odd"]) + ("" if odd else " (two-way, no majority)"))
         break
+
+    # A ZeroLag server (v1.6+) drops a client whose game diverged from the majority's before relaying its hash, so
+    # the hashes in its replay all agree and the game went on; what it did is in its message to the players.
+    if not out["game"]["out_of_sync"]:
+        for m in out["server_messages"]:
+            mm = re.match(r"(?:(.+)'s game|The games of (.+)) went out of sync with everyone else's at (\d+:\d\d); ", m["text"])
+            if mm:
+                who = [mm.group(1)] if mm.group(1) else [x.strip() for x in mm.group(2).split(",")]
+                mins, secs = mm.group(3).split(":")
+                frame = int(round((int(mins) * 60 + int(secs)) * 1000.0 / (frame_ms or 120)))
+                out["game"]["out_of_sync"] = True
+                out["game"]["desync"] = {"frame": frame, "t": mm.group(3), "clients": None, "odd": who,
+                                         "undecided": False, "dropped": True, "continued": True}
+                add_event(frame, "desync", ", ".join(who) + " (dropped; the game went on)")
+                break
     out["events"].sort(key=lambda e: e["frame"])
     if out["start_utc"] is None and file_time is not None:
         out["start_utc"] = file_time.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -637,6 +652,8 @@ def render_text(d):
         ds = g["desync"]
         if ds.get("undecided"):
             lines.append("  OUT OF SYNC at %s (frame %d): %s disagree, no majority" % (ds["t"], ds["frame"], " and ".join(ds["odd"])))
+        elif ds.get("dropped"):
+            lines.append("  OUT OF SYNC at %s: %s diverged and was dropped; the game went on" % (ds["t"], ", ".join(ds["odd"])))
         else:
             lines.append("  OUT OF SYNC at %s (frame %d): %s diverged from the other %d" % (
                 ds["t"], ds["frame"], ", ".join(ds["odd"]), ds["clients"] - len(ds["odd"])))

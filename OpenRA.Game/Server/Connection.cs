@@ -48,7 +48,7 @@ namespace OpenRA.Server
 		readonly object sendLock = new();
 		readonly ManualResetEventSlim sendSignal = new(false);
 		List<byte[]> pending = new();
-		bool sendsHeld;
+		int sendsHeld;
 		bool sendCompleted;
 		readonly ManualResetEventSlim sendLoopExited = new(false);
 		volatile bool receiveLoopExited;
@@ -301,7 +301,7 @@ namespace OpenRA.Server
 					return false;
 
 				pending.Add(data);
-				if (!sendsHeld)
+				if (sendsHeld == 0)
 					sendSignal.Set();
 
 				return true;
@@ -310,20 +310,22 @@ namespace OpenRA.Server
 
 		/// <summary>
 		/// Queue outgoing packets without waking the send thread until ReleaseSends, so that a burst of packets
-		/// for this client (a frame close) goes out as one write. Always paired with ReleaseSends.
+		/// for this client (a frame close) goes out as one write. Always paired with ReleaseSends; holds nest.
 		/// </summary>
 		public void HoldSends()
 		{
 			lock (sendLock)
-				sendsHeld = true;
+				sendsHeld++;
 		}
 
 		public void ReleaseSends()
 		{
 			lock (sendLock)
 			{
-				sendsHeld = false;
-				if (pending.Count > 0)
+				if (sendsHeld > 0)
+					sendsHeld--;
+
+				if (sendsHeld == 0 && pending.Count > 0)
 					sendSignal.Set();
 			}
 		}
@@ -334,7 +336,7 @@ namespace OpenRA.Server
 			lock (sendLock)
 			{
 				sendCompleted = true;
-				sendsHeld = false;
+				sendsHeld = 0;
 				sendSignal.Set();
 			}
 		}

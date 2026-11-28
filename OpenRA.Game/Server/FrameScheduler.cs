@@ -507,6 +507,9 @@ namespace OpenRA.Server
 
 		double FramePeriod => netFrameInterval * timestep * pace;
 
+		/// <summary>Game time per net frame in milliseconds, at full speed.</summary>
+		public int FrameMs => netFrameInterval * timestep;
+
 		/// <summary>A client sent the orders for its local frame <paramref name="clientFrame"/>.</summary>
 		public void ReceivePacket(int client, int clientFrame, byte[] data, long now)
 		{

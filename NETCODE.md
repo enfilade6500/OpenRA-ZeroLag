@@ -692,7 +692,7 @@ four seconds later, 1,166 times in three and a half hours. The ban list only app
 clients with a handshake, so from test4 the address is banned whether or not one happened,
 and a banned address is turned away in `AcceptConnection`, before any packet is read from it.
 
-### Desyncs: keep the replay, name the client
+### Desyncs: keep the replay, name the client, drop only them
 
 Every client sends the server a hash of its world every net frame, and the server compares
 each frame's hashes as they arrive. When two disagree the release server logs "Out of sync
@@ -702,22 +702,48 @@ lines for one event. Its own comment calls a server-side replay of a desynced ga
 useful"; it is the only record of what diverged. A month of this server's logs (3,160 games,
 34 out of sync, about one in a hundred) could say when a game went out of sync and nothing
 else: not which client, and no replay to find out from. The digests in `openra-grab` showed
-zero desyncs for the same month, because the replays they read had all been destroyed.
+zero desyncs for the same month, because the replays they read had all been destroyed. And
+every client ends its own game the moment the odd hash reaches it, so one player's modified
+or broken game ends everyone's.
 
-From test5 the server keeps recording. The first disagreement is logged once, with the two
-hashes and who sent them, and the hashes for that frame go on being collected: once every
-client has reported it, or a client is 50 frames past it, or the game ends, one line groups
-the clients by hash, and the players get a message. With three or more reports the hash most
-clients agree on stands for the game and the rest are named as having diverged from it
-("Out of sync at frame 3350: ENR's game differs from the other 2."); with two there is no
-majority and both are named ("Edward's and ENR's games disagree."). The frames after the
-first are not compared or logged: everything disagrees from there on. The replay plays back
-to the desync frame and pauses there, as a client's own replay of a desynced game already
-does, and its digest reports the frame and the odd client out.
+The game does not need the hashes to advance; only the orders gate a frame. So from test6 the
+dynamic netcode holds each frame's hashes until every connected client has reported that frame
+(a client that leaves completes the frames it never reported; a frame nobody completes within
+100 frames, 12 s, is resolved with what it has), and only then relays them, all in one write per
+connection. Three outcomes:
 
-The harness scenarios `desync` (four players, p4 reports a wrong hash from frame 200) and
-`desync2` (two players) check the naming, that every client got exactly one server line,
-and that the recording survived.
+- All agree, the normal case: relayed and recorded as before.
+- A strict majority of the connected clients agrees: the others have diverged. Before anything
+  is relayed they are told ("Your game went out of sync with the other 3 at 6:42 and was
+  disconnected; they play on." in the connection-lost dialog) and dropped, their hashes for
+  this and any later frame are thrown away, the majority's go out, the rest get one line
+  ("ENR's game went out of sync with everyone else's at 6:42; ENR has been disconnected and the
+  game continues."), and the log has one line with every hash and who reported it. The survivors
+  never see a disagreeing hash; their game, and the server's replay, go on. A hash that arrives
+  after its frame was resolved is compared with what was relayed: agree and it goes out late,
+  disagree and that client is dropped alone, with the same messages.
+- No majority (two clients, or a tie): nobody can say whose game is right. Everyone gets every
+  hash and ends their game, as on the release server, but the replay is kept (it plays to that
+  frame and pauses, as a client's own replay of a desynced game does), the log names the sides,
+  and the players are told ("Out of sync at 9:24: Edward's and ENR's games disagree."). A stale
+  frame with a disagreement and no majority is relayed to nobody; the next complete frame
+  decides.
+
+`openra-replay-digest` reports a kept replay's desync either way: from the hashes when they
+disagree, and from the server's message when the diverged client was dropped and the hashes
+in the file all agree. With `Server.Netcode=classic` the hashes are relayed as they arrive and
+nothing can be dropped in time; there the first disagreement is logged once, naming the
+clients, and the replay is kept.
+
+Checked by the harness (`desync`: p4 reports a wrong hash from frame 200 and is dropped with
+the message, p1–p3 see no disagreement and play on; `desync2`: two players, both told, both
+end; `desynclate` and `synclate`: p4's hashes 15 s late, dropped alone when wrong and relayed
+when right; `desyncburst`: p4's hashes arrive several frames per write, so its reports for the
+frames after the bad one are already held and must go with it — the bug the first cut had),
+and by three release clients under Xvfb on a 3-player map with one client patched to report a
+wrong hash from frame 300: the patched one got the dialog at 0:36, the other two played on to
+the end with no sync report written, the server's replay plays through in a release client,
+and its digest says "c3 diverged and was dropped; the game went on".
 
 ## Testing
 

@@ -312,6 +312,10 @@ namespace NetHarness
 		readonly Queue<OrderPacket> sentOrders = new();
 		readonly Queue<byte[]> queuedSyncPackets = new();
 
+		/// <summary>Sync packets wait this long before riding along with a write: hashes that reach the server long after the orders.</summary>
+		public double SyncDelayMs;
+		readonly Queue<(double Due, byte[] Packet)> delayedSyncPackets = new();
+
 		public FakeClient(string name, CpuSpec cpu, int seed, int expectedClients, double ordersPerSecond)
 		{
 			this.name = name;
@@ -543,6 +547,19 @@ namespace NetHarness
 				while (queuedSyncPackets.Count > 0)
 				{
 					var q = queuedSyncPackets.Dequeue();
+					if (SyncDelayMs > 0)
+					{
+						delayedSyncPackets.Enqueue((Clock.Now + SyncDelayMs, q));
+						continue;
+					}
+
+					ms.Write(BitConverter.GetBytes(q.Length));
+					ms.Write(q);
+				}
+
+				while (delayedSyncPackets.Count > 0 && delayedSyncPackets.Peek().Due <= Clock.Now)
+				{
+					var q = delayedSyncPackets.Dequeue().Packet;
 					ms.Write(BitConverter.GetBytes(q.Length));
 					ms.Write(q);
 				}
@@ -588,8 +605,9 @@ namespace NetHarness
 			if (!NoSync)
 				queuedSyncPackets.Enqueue(OrderIO.SerializeSync((netFrameNumber, reportedHash, defeatState)));
 
-			ReceiveSync(netFrameNumber, hash);
-			Record((clientId, OrderIO.SerializeSync((netFrameNumber, hash, defeatState))));
+			// A diverged game believes its own hash: it compares the others' against the one it reported
+			ReceiveSync(netFrameNumber, reportedHash);
+			Record((clientId, OrderIO.SerializeSync((netFrameNumber, reportedHash, defeatState))));
 			Metrics.FramesProcessed = netFrameNumber;
 			netFrameNumber++;
 		}

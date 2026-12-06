@@ -818,16 +818,15 @@ namespace OpenRA.Test
 			Assert.That(privateLines, Has.Count.EqualTo(1), "The private line should follow the public one.");
 			Assert.That(privateLines[0].Client, Is.EqualTo(1));
 			Assert.That(privateLines[0].T, Is.InRange(62000, 64000), "The private line should follow a couple of seconds later.");
-			Assert.That(privateLines[0].M, Does.StartWith(">>> P1, THIS IS ABOUT YOU: the game is slowed to 85%")
-				.And.Contain("managing about 87%").And.Contain("\"Enable VSync\"").And.Contain("\"Limit framerate to game tick rate\"").And.Not.Contain("60 Hz"));
+			Assert.That(privateLines[0].M, Does.StartWith("P1: the game is slowed to 85%")
+				.And.Contain("managing about 87%").And.Contain("plug in the charger").And.Contain("Close other programs").And.Not.Contain("VSync"));
 
 			Step(90000, 70, 1);
 			Assert.That(messages, Has.Count.EqualTo(2), "A large further slowdown should be announced once the interval has passed.");
 			Assert.That(messages[1].M, Does.StartWith("Slowing the game to 70%"));
 			Step(93000, 70, 1);
-			Assert.That(privateLines, Has.Count.EqualTo(2), "A further slowdown for the same player should bring a new private line.");
-			Assert.That(privateLines[1].M, Does.Contain("slowed to 70%"));
-			Assert.That(privateLines.Any(l => l.M.Contains("keeping up again")), Is.False, "...and no all-clear.");
+			Step(94000, 70, 1);
+			Assert.That(privateLines, Has.Count.EqualTo(1), "A further slowdown for the same player should bring no second private line and no all-clear.");
 
 			var before = messages.Count;
 			for (long t = 91000; t < 151000; t += 1000)
@@ -843,7 +842,7 @@ namespace OpenRA.Test
 			var allClear = privateLines.Where(l => l.T > 151000).ToList();
 			Assert.That(allClear, Has.Count.EqualTo(1), "The player told should be given the all-clear once.");
 			Assert.That(allClear[0].Client, Is.EqualTo(1));
-			Assert.That(allClear[0].M, Is.EqualTo(">>> P1: your computer is keeping up again."));
+			Assert.That(allClear[0].M, Is.EqualTo("P1: your computer is keeping up again."));
 			Assert.That(allClear[0].T, Is.InRange(messages[^1].T + 1, messages[^1].T + 4000),
 				"The all-clear should follow shortly after full speed is announced.");
 
@@ -857,7 +856,7 @@ namespace OpenRA.Test
 			Assert.That(afterKick.Value.Message, Is.EqualTo("The game is back to full speed."));
 			Assert.That(kick.Tick(7000, 100, null, 0, -1, 10), Is.Null, "...and only once.");
 
-			var named = new GameSpeedAnnouncer(true, null, i => $"P{i}", fastGameSpeed: true);
+			var named = new GameSpeedAnnouncer(true, null, i => $"P{i}");
 			var m1 = named.Tick(0, 80, 1, 0, -1, 10, 82);
 			Assert.That(m1, Is.Not.Null);
 			Assert.That(m1.Value.Message, Does.Contain("P1's computer"));
@@ -866,17 +865,16 @@ namespace OpenRA.Test
 			Assert.That(pm, Is.Not.Null);
 			Assert.That(pm.Value.Message, Is.Null);
 			Assert.That(pm.Value.PrivateClient, Is.EqualTo(1));
-			Assert.That(pm.Value.PrivateMessage, Does.StartWith(">>> P1, THIS IS ABOUT YOU:")
-				.And.Contain("At this game speed, VSync alone causes this on a 60 Hz monitor."));
+			Assert.That(pm.Value.PrivateMessage, Does.StartWith("P1: the game is slowed to 80%"));
 
 			var m3 = named.Tick(40000, 70, 2, 0, -1, 10, 72);
 			Assert.That(m3?.Message, Does.Contain("P2's computer"), "A slowdown for another player should be announced.");
 			var l1 = named.Tick(43000, 70, 2, 0, -1, 10, 72);
 			var l2 = named.Tick(44000, 70, 2, 0, -1, 10, 72);
 			Assert.That(l1?.PrivateClient, Is.EqualTo(1), "The player told before should get the all-clear.");
-			Assert.That(l1.Value.PrivateMessage, Is.EqualTo(">>> P1: your computer is keeping up again."));
+			Assert.That(l1.Value.PrivateMessage, Is.EqualTo("P1: your computer is keeping up again."));
 			Assert.That(l2?.PrivateClient, Is.EqualTo(2), "The new slowest player should get the flag.");
-			Assert.That(l2.Value.PrivateMessage, Does.StartWith(">>> P2, THIS IS ABOUT YOU:"));
+			Assert.That(l2.Value.PrivateMessage, Does.StartWith("P2: the game is slowed to 70%"));
 			Assert.That(named.Tick(45000, 70, 2, 0, -1, 10, 72), Is.Null);
 
 			var floor = new GameSpeedAnnouncer(false, null, i => $"P{i}");
@@ -886,7 +884,7 @@ namespace OpenRA.Test
 			Assert.That(m2.Value.PrivateMessage, Is.Null);
 			var f2 = floor.Tick(3000, 100, null, 1, 2, 75);
 			Assert.That(f2?.PrivateClient, Is.EqualTo(2));
-			Assert.That(f2.Value.PrivateMessage, Does.StartWith(">>> P2, THIS IS ABOUT YOU: your computer can't keep up with the game even at 75%"));
+			Assert.That(f2.Value.PrivateMessage, Does.StartWith("P2: your computer can't keep up with the game even at 75%"));
 		}
 
 		[Test]
@@ -898,14 +896,15 @@ namespace OpenRA.Test
 			Assert.That(a.Tick(4000, 60, 1, 0, -1, 10)?.PrivateClient, Is.EqualTo(1), "The private line should follow.");
 			Assert.That(a.Tick(40000, 90, 1, 0, -1, 10), Is.Null, "A partial recovery should not be announced.");
 			Assert.That(a.Tick(80000, 78, 1, 0, -1, 10)?.Message, Does.StartWith("Slowing the game to 78%"), "A slowdown from the quiet peak should be announced.");
-			Assert.That(a.Tick(83000, 78, 1, 0, -1, 10)?.PrivateMessage, Does.Contain("slowed to 78%"), "The private line should follow again.");
+			Assert.That(a.Tick(83000, 78, 1, 0, -1, 10), Is.Null, "The same player should not be told privately a second time.");
+			Assert.That(a.Tick(84000, 78, 1, 0, -1, 10), Is.Null);
 			Assert.That(a.Tick(120000, 100, null, 0, -1, 10), Is.Null, "Full speed should wait for the settle time.");
 			Assert.That(a.Tick(131000, 100, null, 0, -1, 10)?.Message, Is.EqualTo("The game is back to full speed."));
 			a.ContinuedWithout(2);
 			Assert.That(a.Tick(132000, 100, null, 0, -1, 10)?.Message, Does.StartWith("P2 has stopped responding; the game continues without them"),
 				"Continuing without a stopped player should be announced at once.");
 			Assert.That(a.Tick(133000, 100, null, 0, -1, 10), Is.Null);
-			Assert.That(a.Tick(134000, 100, null, 0, -1, 10)?.PrivateMessage, Is.EqualTo(">>> P1: your computer is keeping up again."),
+			Assert.That(a.Tick(134000, 100, null, 0, -1, 10)?.PrivateMessage, Is.EqualTo("P1: your computer is keeping up again."),
 				"The all-clear should follow full speed.");
 			Assert.That(a.Tick(135000, 100, null, 0, -1, 10), Is.Null);
 		}

@@ -930,5 +930,89 @@ namespace OpenRA.Test
 				}
 			}
 		}
+
+		// Runs a last-player clock (Server.LastPlayerTimeLimit) from the moment a game is down to `players` human
+		// players, ticking once a second, and returns what it said and when, and when it ended the game.
+		static (List<(int T, string M)> Said, int EndedAt, int Ends) RunLastPlayerClock(int limitMinutes, int seconds, int players = 1, int skipFrom = -1, int skipTo = -1)
+		{
+			const long T0 = 5000000;
+			var clock = new LastPlayerLimit(limitMinutes);
+			Assert.That(clock.Running, Is.False);
+			Assert.That(clock.Tick(T0 - 1000, 3), Is.EqualTo(((string)null, false)), "A clock that is not running says and does nothing.");
+			clock.PlayerLeft(T0, players);
+			var said = new List<(int, string)>();
+			var endedAt = -1;
+			var ends = 0;
+			for (var t = 1; t <= seconds; t++)
+			{
+				if (t >= skipFrom && t <= skipTo)
+					continue;
+
+				var (message, end) = clock.Tick(T0 + t * 1000L, players);
+				if (message != null)
+					said.Add((t, message));
+				if (end)
+				{
+					ends++;
+					if (endedAt < 0)
+						endedAt = t;
+				}
+			}
+
+			return (said, endedAt, ends);
+		}
+
+		[Test]
+		public void LastPlayerClockKeepsItsSchedule()
+		{
+			var clock = new LastPlayerLimit(20);
+			Assert.That(clock.PlayerLeft(1000, 3), Is.False, "A game with three human players left is not on the clock.");
+			Assert.That(clock.PlayerLeft(2000, 2), Is.False, "Nor one with two.");
+			Assert.That(clock.PlayerLeft(3000, 1), Is.True, "The leaving that brings a game down to one human player starts the clock.");
+			Assert.That(clock.PlayerLeft(600000, 0), Is.False, "The last player leaving later does not start it again.");
+			Assert.That(clock.Tick(3000 + 20 * 60000L - 1, 0).End, Is.False);
+			Assert.That(clock.Tick(3000 + 20 * 60000L, 0).End, Is.True, "The limit counts from the first moment.");
+
+			var (said, endedAt, ends) = RunLastPlayerClock(20, 30 * 60);
+			Assert.That(said, Is.EqualTo(new[]
+			{
+				(300, "Only one player is left in this game. The server ends such a game after 20 minutes: 15 minutes remain."),
+				(900, "Only one player is left in this game. The server ends such a game after 20 minutes: 5 minutes remain."),
+			}), "The default limit: the limit and the time left, five minutes in and five minutes before the end.");
+			Assert.That((endedAt, ends), Is.EqualTo((1200, 1)), "The game is ended at 20:00, once.");
+
+			(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, players: 0);
+			Assert.That(said.Select(x => x.M), Has.All.StartsWith("No players are left in this game."), "With only spectators left the lines say so.");
+			Assert.That(endedAt, Is.EqualTo(1200));
+			Assert.That(new LastPlayerLimit(20).EndMessage(1), Is.EqualTo("The server ended this game: it had one player left for 20 minutes, the limit on this server."));
+			Assert.That(new LastPlayerLimit(1).EndMessage(0), Is.EqualTo("The server ended this game: it had no players left for 1 minute, the limit on this server."));
+
+			// A server held up from 4:00 to 16:00 says one thing, the later one, with the time that is really left
+			(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, skipFrom: 240, skipTo: 960);
+			Assert.That(said, Has.Count.EqualTo(1));
+			Assert.That(said[0].M, Does.EndWith("after 20 minutes: 4 minutes remain."));
+			Assert.That(endedAt, Is.EqualTo(1200));
+
+			// Held up past the limit: the game is ended at the next tick, without a word
+			(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, skipFrom: 100, skipTo: 1500);
+			Assert.That(said, Is.Empty);
+			Assert.That(endedAt, Is.EqualTo(1501));
+		}
+
+		[TestCase(11, new[] { 300, 360 }, new[] { 6, 5 }, TestName = "LastPlayerClock: 11 minutes, both lines")]
+		[TestCase(10, new[] { 300 }, new[] { 5 }, TestName = "LastPlayerClock: 10 minutes, one line 5 minutes before the end")]
+		[TestCase(8, new[] { 180 }, new[] { 5 }, TestName = "LastPlayerClock: 8 minutes, one line 5 minutes before the end")]
+		[TestCase(5, new[] { 240 }, new[] { 1 }, TestName = "LastPlayerClock: 5 minutes, one line 1 minute before the end")]
+		[TestCase(2, new[] { 60 }, new[] { 1 }, TestName = "LastPlayerClock: 2 minutes, one line 1 minute before the end")]
+		[TestCase(1, new int[0], new int[0], TestName = "LastPlayerClock: 1 minute, no line")]
+		public void LastPlayerClockAdaptsToShortLimits(int limit, int[] saidAt, int[] remaining)
+		{
+			var (said, endedAt, ends) = RunLastPlayerClock(limit, 1000);
+			Assert.That(said.Select(x => x.T), Is.EqualTo(saidAt));
+			for (var i = 0; i < remaining.Length; i++)
+				Assert.That(said[i].M, Does.EndWith(remaining[i] == 1 ? ": 1 minute remains." : $": {remaining[i]} minutes remain."));
+
+			Assert.That((endedAt, ends), Is.EqualTo((limit * 60, 1)));
+		}
 	}
 }

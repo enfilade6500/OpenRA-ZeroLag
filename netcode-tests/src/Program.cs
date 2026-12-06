@@ -110,6 +110,42 @@ namespace NetHarness
 				return new() { Good("p1"), Good("p2"), Good("p3"), Good("p4"), rogue };
 			}),
 
+			["lastplayer"] = ("a 3-player game with a spectator; p2 quits 10 s in and p3 15 s in, p1 and the spectator stay. The server (Server.LastPlayerTimeLimit=N, and --lastplayerlimit N here; default 20) must say the limit and the time left on schedule and end the game N minutes after p3 left, telling both why (run N*60+40 s)", () =>
+			{
+				var p1 = Good("p1");
+				p1.ExpectKick = true;
+				var p2 = Good("p2");
+				p2.LeaveAfterSec = 10;
+				var p3 = Good("p3");
+				p3.LeaveAfterSec = 15;
+				var watcher = Good("watcher");
+				watcher.Spectator = true;
+				watcher.ExpectKick = true;
+				return new() { p1, p2, p3, watcher };
+			}),
+
+			["lastplayer2"] = ("as lastplayer, but p1 quits too, 30 s after p3: only the spectator is left, and the clock that started when p3 left must keep running and end the game for the spectator at the same moment", () =>
+			{
+				var p1 = Good("p1");
+				p1.LeaveAfterSec = 45;
+				var p2 = Good("p2");
+				p2.LeaveAfterSec = 10;
+				var p3 = Good("p3");
+				p3.LeaveAfterSec = 15;
+				var watcher = Good("watcher");
+				watcher.Spectator = true;
+				watcher.ExpectKick = true;
+				return new() { p1, p2, p3, watcher };
+			}),
+
+			["lastplayer0"] = ("a 3-player game with a spectator in which only the spectator quits: three human players remain, so with Server.LastPlayerTimeLimit=1 nothing may be said and nobody disconnected (run 100 s)", () =>
+			{
+				var watcher = Good("watcher");
+				watcher.Spectator = true;
+				watcher.LeaveAfterSec = 10;
+				return new() { Good("p1"), Good("p2"), Good("p3"), watcher };
+			}),
+
 			["desync"] = ("p4's game diverges at net frame 200 (it reports a wrong hash from then on); the server must drop p4 with a message before its hash reaches anyone, tell the other three, who play on in sync, and keep recording the replay", () =>
 			{
 				var p4 = Good("p4");
@@ -480,6 +516,7 @@ namespace NetHarness
 			var windowStart = start + warmup * 1000;
 			var windowEnd = start + (warmup + duration) * 1000;
 			var leavers = clients.Select((c, i) => (c, specs.Where(x => !x.NeverReady).ElementAt(i).LeaveAfterSec)).Where(x => !double.IsNaN(x.LeaveAfterSec)).ToList();
+			var leftAt = new Dictionary<string, double>();
 			// Scripted chat: once the server has announced a slowdown, p1 asks !speed, then p1, p2, p3 vote !kickslow
 			var voteScript = opts.GetValueOrDefault("votekick", "0") == "1";
 			var voteStage = 0;
@@ -497,7 +534,10 @@ namespace NetHarness
 			{
 				foreach (var (c, leaveAfter) in leavers)
 					if (!c.Closed && Clock.Now >= windowStart + leaveAfter * 1000)
+					{
+						leftAt[c.Metrics.Name] = Clock.Now;
 						c.Stop();
+					}
 
 				while (speedAt.Count > 0 && Clock.Now >= windowStart + speedAt.Peek() * 1000)
 				{
@@ -683,6 +723,73 @@ namespace NetHarness
 				if (!ok)
 					result.LockstepOk = false;
 				extraChecks.Add((ok ? "DESYNC HANDLED: " : "DESYNC FAIL: ") + detail);
+			}
+
+			// The last-player limit (Server.LastPlayerTimeLimit=N on the server, --lastplayerlimit N here). The clock starts
+			// when the second-to-last human player leaves (p3). Those who stay must get the scheduled lines at the right
+			// moments and no others, keep receiving the game until the limit, and then be disconnected with the reason.
+			if (scenarioName.StartsWith("lastplayer", StringComparison.Ordinal))
+			{
+				var limit = int.Parse(opts.GetValueOrDefault("lastplayerlimit", "20"), CultureInfo.InvariantCulture);
+				bool IsLimitLine(string t) => t.Contains("left in this game.", StringComparison.Ordinal) || t.StartsWith("error:The server ended this game", StringComparison.Ordinal);
+				var stayers = all.Where(c => c.ExpectKick).ToList();
+				if (scenarioName == "lastplayer0")
+				{
+					var said = all.SelectMany(c => c.ServerMessages.Select(m => m.Text)).Where(IsLimitLine).ToList();
+					var still = clients.Where(c => !c.Spectator).ToList();
+					var ok = said.Count == 0 && still.All(c => !c.Closed || c.Metrics.Fatal == null) && still.All(c => !c.GotServerError);
+					if (!ok)
+						result.LockstepOk = false;
+					extraChecks.Add((ok ? "LAST PLAYER LIMIT NOT APPLIED, as it should not be: " : "LAST PLAYER LIMIT FAIL: ")
+						+ $"{still.Count} human players stayed after the spectator left; lines about the limit: {said.Count}; disconnected by the server: {still.Count(c => c.GotServerError)}");
+				}
+				else
+				{
+					var t0 = leftAt.GetValueOrDefault("p3", double.NaN);
+					var players = scenarioName == "lastplayer2" ? "No players are" : "Only one player is";
+					var plural = limit == 1 ? "1 minute" : limit + " minutes";
+
+					// The schedule of LastPlayerLimit, restated: (seconds after the clock started, minutes said to remain)
+					var lead = limit > 5 ? 5 : limit > 1 ? 1 : 0;
+					var expected = new List<(int At, int Remaining)>();
+					if (limit > 10)
+						expected.Add((300, limit - 5));
+					if (lead > 0)
+						expected.Add(((limit - lead) * 60, lead));
+
+					var ok = !double.IsNaN(t0);
+					var details = new List<string>();
+					foreach (var c in stayers)
+					{
+						var lines = c.ServerMessages.Where(m => IsLimitLine(m.Text)).Select(m => (At: (m.T - t0) / 1000, m.Text)).ToList();
+						var notices = lines.Where(l => !l.Text.StartsWith("error:", StringComparison.Ordinal)).ToList();
+						var end = lines.Where(l => l.Text.StartsWith("error:", StringComparison.Ordinal)).ToList();
+						var noticesOk = notices.Count == expected.Count;
+						for (var i = 0; noticesOk && i < expected.Count; i++)
+						{
+							var who = scenarioName == "lastplayer2" && expected[i].At < 30 ? "Only one player is" : players;
+							var text = $"{who} left in this game. The server ends such a game after {plural}: " +
+								(expected[i].Remaining == 1 ? "1 minute remains." : $"{expected[i].Remaining} minutes remain.");
+							noticesOk = notices[i].Text == text && Math.Abs(notices[i].At - expected[i].At) < 3;
+						}
+
+						var reason = $"error:The server ended this game: it had {(scenarioName == "lastplayer2" ? "no players" : "one player")} left for {plural}, the limit on this server.";
+						var endOk = end.Count == 1 && end[0].Text == reason && Math.Abs(end[0].At - limit * 60) < 3 && c.Closed && c.GotServerError;
+						if (!noticesOk || !endOk)
+							ok = false;
+						details.Add($"{c.Metrics.Name}: " + string.Join("; ", lines.Select(l => string.Format(CultureInfo.InvariantCulture, "[{0}:{1:00}] {2}", (int)l.At / 60, (int)l.At % 60, l.Text)))
+							+ (lines.Count == 0 ? "nothing said" : "") + $" (disconnected={(c.Closed && c.GotServerError ? "yes" : "NO")})");
+					}
+
+					// p1 must have gone on receiving the game for the whole of the limit (lastplayer), not been frozen out
+					var p1 = all.First(c => c.Metrics.Name == "p1");
+					if (scenarioName == "lastplayer" && p1.Metrics.FramesProcessed < (limit * 60 - 10) * 1000 / 120)
+						ok = false;
+
+					if (!ok)
+						result.LockstepOk = false;
+					extraChecks.Add((ok ? "LAST PLAYER LIMIT HELD" : "LAST PLAYER LIMIT FAIL") + $" (limit {plural}; times are from the moment p3 left; p1 processed {p1.Metrics.FramesProcessed} frames): " + string.Join(" | ", details));
+				}
 			}
 
 			result.ExtraChecks = extraChecks;

@@ -29,7 +29,8 @@ namespace OpenRA.Server
 			$"MaxCatchUpSpeed={s.MaxCatchUpSpeed} MaxWaitForStalledPlayer={s.MaxWaitForStalledPlayer} StartDelay={s.StartDelay} " +
 			$"AnnounceGameSpeed={s.AnnounceGameSpeed} AnnounceSpeedChanges={s.AnnounceSpeedChanges} NameSlowestPlayer={s.NameSlowestPlayer} " +
 			$"VoteKickSlowest={s.VoteKickSlowest} EnableVoteKick={s.EnableVoteKick} ZeroLagNotice={s.ZeroLagNotice} " +
-			$"LobbyOptions={string.Join(",", s.LobbyOptions)} MinGameSpeedByPlayers={string.Join(",", s.MinGameSpeedByPlayers)}";
+			$"LobbyOptions={string.Join(",", s.LobbyOptions)} MinGameSpeedByPlayers={string.Join(",", s.MinGameSpeedByPlayers)} " +
+			$"LastPlayerTimeLimit={s.LastPlayerTimeLimit}";
 
 		/// <summary>
 		/// Server.MinGameSpeedByPlayers ("players:percent" entries; "players=percent" is accepted too) as (players, percent)

@@ -73,13 +73,14 @@ Server.LobbyOptions=explored=True,startingcash=10000   # other preferences, id=v
 Server.MaxCatchUpSpeed=200          # ask a player far behind for at most 2x (default 400)
 Server.MaxWaitForStalledPlayer=0    # never pause for a player who stops responding (default 3000 ms)
 Server.StartDelay=0                 # start the moment the last player has loaded (default 2000 ms: let their graphics warm up first)
+Server.LastPlayerTimeLimit=0        # never end a game because one human player is left (default 20: the minutes it may go on after that)
 Server.Netcode=classic              # original behaviour, without swapping the file back
 Server.ZeroLagNotice=False          # no "server: type !help for special server info and commands." line when players join
 ```
 
 The README explains each one. Defaults are: announcements on, nobody named, no vote, a 30%
 floor, a 3 s lag budget, buffering up to 1.5 s, catch-up up to 4x, a 3 s pause at most, join
-notice off.
+notice off, 20 minutes for a game that is down to one human player.
 
 ## Rolling back
 
@@ -248,7 +249,7 @@ short of someone noticing the server has vanished from the list.
 ## Reading the log
 
 ```sh
-grep -E "Netcode:|Slowing|too slow|caught up|full speed|behind|dropped out|buffer|waiting|waited|paused|Summary for|Server not keeping up|Server summary|vote" Logs/dedicated-server.log
+grep -E "Netcode:|Slowing|too slow|caught up|full speed|behind|dropped out|buffer|waiting|waited|paused|Summary for|Server not keeping up|Server summary|vote|is down to|Ending the game" Logs/dedicated-server.log
 ```
 
 - `Slowing the game to 78% ... so that Name can keep up (their computer is managing 80% ...)` —
@@ -265,6 +266,13 @@ grep -E "Netcode:|Slowing|too slow|caught up|full speed|behind|dropped out|buffe
 - `Name is 3.4s behind because of connection dropouts (2.1s in the last 3s), not their
   computer; the game is not slowed down for them.` — what it says.
 - `Players behind: ...` — every 10 s while anyone is more than 0.5 s behind.
+- `The game is down to one human player (Name): the server will end it in 20 minutes
+  (Server.LastPlayerTimeLimit).` — a player's leaving left one human player in the game (or
+  `no human players`, with spectators still watching). Nearly every game logs this seconds
+  before it ends, as the last two players leave one after the other. `Ending the game: one
+  human player (Name) for 20 minutes (Server.LastPlayerTimeLimit). Disconnecting Name, Other.`
+  is the rare case where someone stayed: they were told at 5 minutes and again 5 minutes
+  before the end, and the server is free again.
 - `Everyone is waiting for Name, who has stopped responding.` then either `Game resumed after
   waiting 1.8s` or `Everyone waited 3.0s for Name ...; the game continues without them.` —
   a dead connection; the only thing that still pauses the game, and only for up to

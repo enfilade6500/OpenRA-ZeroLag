@@ -1019,6 +1019,90 @@ static class Tests
 		Check(summary != null && summary.Contains("kept up throughout"), "serverload: a deliberate wait for a stopped player is not the host's lateness: " + summary);
 	}
 
+	// Runs a last-player clock from the moment a game is down to `players` human players, ticking once a second
+	// for `seconds`, and returns what it said and when (seconds after the start) and when it ended the game (-1: never).
+	static (List<(int T, string M)> Said, int EndedAt, int Ends) RunLastPlayerClock(int limitMinutes, int seconds, int players = 1, int skipFrom = -1, int skipTo = -1)
+	{
+		const long T0 = 5000000;
+		var clock = new LastPlayerLimit(limitMinutes);
+		Check(!clock.Running, $"limit {limitMinutes}: the clock does not run before anyone has left");
+		Check(clock.Tick(T0 - 1000, 3).Message == null && !clock.Tick(T0 - 1000, 3).End, $"limit {limitMinutes}: nothing is said or done before it runs");
+		clock.PlayerLeft(T0, players);
+		var said = new List<(int, string)>();
+		var endedAt = -1;
+		var ends = 0;
+		for (var t = 1; t <= seconds; t++)
+		{
+			// A server held up for a while does not tick
+			if (t >= skipFrom && t <= skipTo)
+				continue;
+
+			var (message, end) = clock.Tick(T0 + t * 1000L, players);
+			if (message != null)
+				said.Add((t, message));
+			if (end)
+			{
+				ends++;
+				if (endedAt < 0)
+					endedAt = t;
+			}
+		}
+
+		return (said, endedAt, ends);
+	}
+
+	static void LastPlayerClockKeepsItsSchedule()
+	{
+		var clock = new LastPlayerLimit(20);
+		Check(!clock.PlayerLeft(1000, 3) && !clock.Running, "a player leaving a game that still has three does not start the clock");
+		Check(!clock.PlayerLeft(2000, 2) && !clock.Running, "nor one leaving a game that still has two");
+		Check(clock.PlayerLeft(3000, 1) && clock.Running, "the leaving that brings a game down to one human player starts it");
+		Check(!clock.PlayerLeft(600000, 0), "the last player leaving later (spectators stay) does not start it again");
+		Check(clock.Tick(3000 + 20 * 60000L - 1, 0).End == false && clock.Tick(3000 + 20 * 60000L, 0).End, "and the limit still counts from the first moment");
+
+		var (said, endedAt, ends) = RunLastPlayerClock(20, 30 * 60);
+		Check(said.Count == 2, $"the default 20 minutes: two lines in all (got {said.Count})");
+		Check(said.Count == 2 && said[0].T == 300 && said[0].M == "Only one player is left in this game. The server ends such a game after 20 minutes: 15 minutes remain.",
+			"five minutes in: the limit and the 15 minutes that remain" + (said.Count > 0 ? $" (at {said[0].T}s: {said[0].M})" : ""));
+		Check(said.Count == 2 && said[1].T == 900 && said[1].M == "Only one player is left in this game. The server ends such a game after 20 minutes: 5 minutes remain.",
+			"five minutes before the end: the limit and the 5 minutes that remain" + (said.Count > 1 ? $" (at {said[1].T}s: {said[1].M})" : ""));
+		Check(endedAt == 1200 && ends == 1, $"the game is ended at 20:00, once (at {endedAt}s, {ends} time(s))");
+
+		// Only spectators left: the same schedule, said of a game with no players
+		(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, players: 0);
+		Check(said.Count == 2 && said[0].M.StartsWith("No players are left in this game.") && endedAt == 1200, "with only spectators left the lines say that no players are left");
+		Check(new LastPlayerLimit(20).EndMessage(1) == "The server ended this game: it had one player left for 20 minutes, the limit on this server.", "the reason given to a last player");
+		Check(new LastPlayerLimit(20).EndMessage(0) == "The server ended this game: it had no players left for 20 minutes, the limit on this server.", "the reason given to spectators");
+
+		// A server that was held up from 4:00 to 16:00 says one thing, the later one, with the time that is really left
+		(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, skipFrom: 240, skipTo: 960);
+		Check(said.Count == 1 && said[0].T == 961 && said[0].M.EndsWith("after 20 minutes: 4 minutes remain."), "a held-up server says the later line once, with the true time left" + (said.Count > 0 ? $" ({said[0].M})" : ""));
+		Check(endedAt == 1200, "and still ends the game at 20:00");
+
+		// Held up past the limit: it ends at the first tick after, without a word
+		(said, endedAt, _) = RunLastPlayerClock(20, 30 * 60, skipFrom: 100, skipTo: 1500);
+		Check(said.Count == 0 && endedAt == 1501, "a server held up past the limit ends the game at its next tick");
+	}
+
+	static void LastPlayerClockAdaptsToShortLimits()
+	{
+		// 10 minutes or less: one line, five minutes before the end
+		var (said, endedAt, _) = RunLastPlayerClock(10, 1000);
+		Check(said.Count == 1 && said[0].T == 300 && said[0].M.EndsWith("after 10 minutes: 5 minutes remain.") && endedAt == 600, "limit 10: one line at 5:00, ends at 10:00");
+		(said, endedAt, _) = RunLastPlayerClock(8, 1000);
+		Check(said.Count == 1 && said[0].T == 180 && said[0].M.EndsWith("after 8 minutes: 5 minutes remain.") && endedAt == 480, "limit 8: one line at 3:00, ends at 8:00");
+		(said, endedAt, _) = RunLastPlayerClock(11, 1000);
+		Check(said.Count == 2 && said[0].T == 300 && said[0].M.EndsWith("6 minutes remain.") && said[1].T == 360 && said[1].M.EndsWith("5 minutes remain.") && endedAt == 660, "limit 11: lines at 5:00 and 6:00, ends at 11:00");
+
+		// 5 minutes or less: the line comes one minute before the end; 1 minute: none
+		(said, endedAt, _) = RunLastPlayerClock(5, 1000);
+		Check(said.Count == 1 && said[0].T == 240 && said[0].M.EndsWith("after 5 minutes: 1 minute remains.") && endedAt == 300, "limit 5: one line at 4:00, ends at 5:00");
+		(said, endedAt, _) = RunLastPlayerClock(2, 1000);
+		Check(said.Count == 1 && said[0].T == 60 && said[0].M.EndsWith("after 2 minutes: 1 minute remains.") && endedAt == 120, "limit 2: one line at 1:00, ends at 2:00");
+		(said, endedAt, _) = RunLastPlayerClock(1, 1000);
+		Check(said.Count == 0 && endedAt == 60, "limit 1: no line, ends at 1:00");
+	}
+
 	static int Main()
 	{
 		ServerLoadMeasuresLostTimeAndRateLimits();
@@ -1055,6 +1139,8 @@ static class Tests
 		OffsetClientIsNotHeldForever();
 		OffsetClientSettlesLikeAnyOther();
 		StartIsDelayedForTheLastLoader();
+		LastPlayerClockKeepsItsSchedule();
+		LastPlayerClockAdaptsToShortLimits();
 		Console.WriteLine(failures == 0 ? "\nALL TESTS PASSED" : $"\n{failures} TEST(S) FAILED");
 		return failures == 0 ? 0 : 1;
 	}

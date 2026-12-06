@@ -185,6 +185,15 @@ namespace OpenRA
 			"startingunits, techlevel, gamespeed, timelimit, and in Red Alert bounty, factundeploy, reusable-engineers.")]
 		public string[] LobbyOptions = { "explored=True", "reusable-engineers=True", "bounty=True" };
 
+		[Desc("Dedicated servers: minutes a game may go on once it is down to one human player, after which the server " +
+			"ends it by disconnecting whoever is still connected, with the reason, and opens its next lobby. A server is " +
+			"occupied for as long as one person leaves a finished game open. The clock starts when a human player's " +
+			"leaving brings the game down to one human player, or to none with spectators still watching; spectators and " +
+			"bots do not count, and a game that began with a single human player is not timed until that player leaves. " +
+			"Those still connected are told the limit and the time left 5 minutes in and again 5 minutes before the end. " +
+			"0: no limit.")]
+		public int LastPlayerTimeLimit = 20;
+
 		[Desc("Dedicated servers, multiplayer games: write Logs/zerolag-pace.log, one line per player per second with " +
 			"what the server measures about the player's progress (frames behind, of which in flight and backlog, " +
 			"milliseconds behind, the speed asked of them) next to what the player's own game reports in its ping " +

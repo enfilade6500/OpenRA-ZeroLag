@@ -160,6 +160,9 @@ namespace OpenRA.Server
 		int? lobbyMinSpeed;
 		SlowestPlayerVote slowestPlayerVote;
 
+		// The clock on a game that is down to one human player (Server.LastPlayerTimeLimit); null when there is no limit
+		LastPlayerLimit lastPlayerLimit;
+
 		volatile ServerState internalState = ServerState.WaitingPlayers;
 
 		// Each event carries the time it was queued, so the loop can tell how long it waited (ServerLoad)
@@ -436,6 +439,7 @@ namespace OpenRA.Server
 									SendPrivateMessage(client, message);
 
 							slowestPlayerVote?.Tick(Game.RunTime, frameScheduler?.SlowestPlayer?.Client);
+							TickLastPlayerLimit();
 						}
 					}
 
@@ -1529,10 +1533,16 @@ namespace OpenRA.Server
 			var version = ZeroLag.Version == "unknown" ? "" : $" {ZeroLag.Version}";
 			var voteKick = s.VoteKickSlowest && s.EnableVoteKick;
 			var lines = new List<string>();
+			var lastPlayerLine = Type == ServerType.Dedicated && s.LastPlayerTimeLimit > 0
+				? $"- When a game is down to one human player, the server ends it after {s.LastPlayerTimeLimit} minute{(s.LastPlayerTimeLimit == 1 ? "" : "s")}"
+				: null;
 
 			if (!dynamic)
 			{
 				lines.Add($"ZeroLag server{version}, running the original (classic) netcode for this game: every player waits for the slowest connection.");
+				if (lastPlayerLine != null)
+					lines.Add(lastPlayerLine);
+
 				lines.Add("Commands:");
 				lines.Add("- !help: this text");
 				lines.Add("- !map: the map's description");
@@ -1553,6 +1563,9 @@ namespace OpenRA.Server
 				: lobbyMinSpeed.HasValue ? $" (next game: {PercentOrNone(lobbyMinSpeed.Value)}, set by the admin)" : "";
 			lines.Add($"- Default minimum game speed limits for PC lag are: {FloorTableDescription()}{current}");
 			lines.Add("- The admin can set a custom minimum speed limit with '!minspeed x', where x is the minimum percentage");
+			if (lastPlayerLine != null)
+				lines.Add(lastPlayerLine);
+
 			lines.Add("- See https://github.com/enfilade6500/openra-zerolag for more details");
 			lines.Add("");
 
@@ -2109,6 +2122,15 @@ namespace OpenRA.Server
 
 				LobbyInfo.Clients.RemoveAll(c => c.Index == toDrop.PlayerIndex);
 
+				// A game that a player's leaving brings down to one human player is on the clock from here
+				if (State == ServerState.GameStarted && !dropClient.IsObserver && lastPlayerLimit != null)
+				{
+					var players = HumanPlayersConnected();
+					if (lastPlayerLimit.PlayerLeft(Game.RunTime, players.Count) && Conns.Any(c => c.Validated))
+						Log.Write("server", $"The game is down to {(players.Count == 1 ? $"one human player ({players[0]})" : "no human players")}: " +
+							$"the server will end it in {lastPlayerLimit.LimitText} (Server.LastPlayerTimeLimit).");
+				}
+
 				// Client was the server admin
 				// TODO: Reassign admin for game in progress via an order
 				if (Type == ServerType.Dedicated && dropClient.IsAdmin && State == ServerState.WaitingPlayers)
@@ -2157,6 +2179,47 @@ namespace OpenRA.Server
 			}
 
 			toDrop.Dispose();
+		}
+
+		/// <summary>The names of the human players (not spectators, not bots) who are still connected to the game.</summary>
+		List<string> HumanPlayersConnected()
+		{
+			return Conns.Where(c => c.Validated)
+				.Select(c => LobbyInfo.ClientWithIndex(c.PlayerIndex))
+				.Where(c => c != null && !c.IsObserver)
+				.Select(c => c.Name)
+				.ToList();
+		}
+
+		/// <summary>
+		/// Server.LastPlayerTimeLimit: says what the clock on a game with one human player left has to say, and when the
+		/// limit is reached disconnects everyone who is still connected, each with the reason. With no connections left the
+		/// game ends the way it does when the last person leaves: the replay is closed and the next lobby opens.
+		/// </summary>
+		void TickLastPlayerLimit()
+		{
+			if (lastPlayerLimit == null || !lastPlayerLimit.Running)
+				return;
+
+			var players = HumanPlayersConnected();
+			var (message, end) = lastPlayerLimit.Tick(Game.RunTime, players.Count);
+			if (message != null)
+				SendMessage(message);
+
+			if (!end)
+				return;
+
+			var connected = Conns.Where(c => c.Validated).ToList();
+			Log.Write("server", $"Ending the game: {(players.Count == 1 ? $"one human player ({players[0]})" : "no human players")} " +
+				$"for {lastPlayerLimit.LimitText} (Server.LastPlayerTimeLimit). " +
+				$"Disconnecting {connected.Select(c => ClientName(c.PlayerIndex)).JoinWith(", ")}.");
+
+			var reason = lastPlayerLimit.EndMessage(players.Count);
+			foreach (var c in connected)
+			{
+				SendOrderTo(c, "ServerError", reason);
+				DropClient(c);
+			}
 		}
 
 		public void SyncLobbyInfo()
@@ -2278,6 +2341,9 @@ namespace OpenRA.Server
 				orderBuffer.Start(gameSpeed, Conns.Where(c => c.Validated).Select(c => c.PlayerIndex));
 
 				State = ServerState.GameStarted;
+
+				if (Type == ServerType.Dedicated && Settings.LastPlayerTimeLimit > 0)
+					lastPlayerLimit = new LastPlayerLimit(Settings.LastPlayerTimeLimit);
 
 				if (IsMultiplayer)
 					OrderLatency = gameSpeed.OrderLatency;

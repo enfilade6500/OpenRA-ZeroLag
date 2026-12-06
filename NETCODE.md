@@ -745,6 +745,44 @@ wrong hash from frame 300: the patched one got the dialog at 0:36, the other two
 the end with no sync report written, the server's replay plays through in a release client,
 and its digest says "c3 diverged and was dropped; the game went on".
 
+### A game with one player left
+
+A dedicated server opens its next lobby only when a started game has no connections left
+(the host's loop: "No one is playing, shutting down..."). One person who leaves a finished
+game open, at the score screen or away from the keyboard, keeps the server out of the list
+for as long as their window stays open. Two months of replays from two boxes (26 Sep to
+28 Nov, 5,123 games with two or more human players, times on the game clock) say how often.
+Half of all games are over 15 seconds after the second-to-last human player leaves, and nine
+in ten within 7 minutes. But 249 (4.9%) went on for more than 20 minutes, 218 of them with no
+bots in the game either, so with nothing left to play. The longest held its server for 20
+hours, and past their 20th minute those games add up to 273 hours: a ninth of all the time
+the seven instances spent in games.
+
+`Server.LastPlayerTimeLimit` (minutes, default 20, `0` for none, dedicated servers only) puts
+a clock on that state. It starts when a human player's leaving brings the game down to one
+human player, or to none with spectators still watching. Spectators and bots do not count: a
+spectator never keeps a game alive, and a player who fights on against bots after an ally
+left has the same 20 minutes. A game that began with one human player (eight in those two
+months) is not timed until that player leaves.
+
+Nothing is said at first, because most people are gone within the minute. Five minutes in,
+whoever is still connected is told "Only one player is left in this game. The server ends such
+a game after 20 minutes: 15 minutes remain.", and again when 5 minutes remain. At the limit
+each of them gets the reason in the connection dialog ("The server ended this game: it had one
+player left for 20 minutes, the limit on this server.") and is disconnected, which ends the
+game the ordinary way: the replay is closed with its metadata and the next lobby opens. A
+limit of 10 minutes or less has the one line, 5 minutes before the end (5 or less: one minute
+before; 1: none). The clock is wall time, so pausing the game does not stop it. The log has a
+line when the clock starts and one when it ends a game, and `!help` states the limit.
+
+`LastPlayerLimit` is the clock and the wording, tested on its own (the schedule for seven
+limits, a server held up past one or both lines, the spectators-only wording). The harness
+scenarios run it through a real server: `lastplayer` (two of three players quit, one stays
+with a spectator: both get the lines on time and the reason at the limit, and the server
+starts its next instance), `lastplayer2` (the last player quits too: the clock keeps running
+for the spectator alone, with the wording for no players), `lastplayer0` (only a spectator
+quits: nothing may happen).
+
 ## Testing
 
 `netcode-tests/` contains a harness of headless clients over simulated bad connections,

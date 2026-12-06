@@ -49,6 +49,9 @@ Wi-Fi hiccup, looks like to the game). Byte order is always preserved, like TCP.
 | desync2 | the same with two players: no majority, so both get every hash and end their game as on a stock server, and both are named |
 | desynclate, synclate | p4's hashes reach the server 15 s after its orders (frames resolved without them): dropped alone when they are wrong, relayed when they are right |
 | desyncburst | as desync, but p4's hashes arrive several frames per write, so its reports for the frames after the bad one are already held when it is dropped |
+| lastplayer | three players and a spectator; p2 and p3 quit, p1 and the spectator stay. With `Server.LastPlayerTimeLimit=N` on the server and `--lastplayerlimit N` here (default 20), both must get the limit's lines on schedule and be disconnected with the reason N minutes after p3 left (run N*60+40 s) |
+| lastplayer2 | the same, and p1 quits 30 s later: the clock keeps running for the spectator alone |
+| lastplayer0 | only the spectator quits: three human players remain, so with `Server.LastPlayerTimeLimit=1` nothing may be said or done (run 100 s) |
 | holetrain, decline, lossload, outage8, deadlink, plateau, floorreturn | patterns measured in real games (see NETCODE.md, v1.1) |
 | melo | the 14-player game from v1.1's first day: p4's PC fine, then ~60% for two minutes, then ~85%, then fine (run 420s) |
 | wander | a PC whose ceiling wanders between ~66% and ~92% for eight minutes (run 480s) |

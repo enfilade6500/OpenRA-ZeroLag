@@ -1,0 +1,368 @@
+#!/bin/sh
+# openra-update: put the newest ZeroLag build on this machine with one command, and restart
+# the instances that nobody is using.
+#
+#   openra-update v1.6       follow channel v1.6 from now on, and update to its newest build
+#   openra-update            update to the newest build of the channel this machine follows
+#   openra-update status     what is installed, what each instance runs, who is connected; changes nothing
+#   openra-update restart    restart the instances still running an older file that nobody is connected to
+#   openra-update wait       the same, checking every 20 s until every instance has been restarted
+#   openra-update rollback   put back the file the last update replaced (run it again to undo that)
+#   openra-update channels   list the channels that have builds
+#
+# A channel is a branch of the ZeroLag repository: "zerolag" is the released version, "v1.6"
+# and the like are versions in testing. GitHub builds OpenRA.Game.dll on every push to such a
+# branch (.github/workflows/zerolag-build.yml) and publishes it as the single commit of branch
+# build/<channel>: the DLL, its SHA-256, a BUILD file saying what it is, and the server tools.
+# This script fetches that commit with git, so there is nothing to copy between machines.
+#
+# An update replaces OpenRA.Game.dll by renaming a new file into place. Instances that are
+# running keep the old file until they restart, so games in progress are not touched; each
+# instance is restarted only when no one is connected to its port (nobody in its lobby or in a
+# game). The ones in use are left alone and reported: run "openra-update restart" later, or
+# "openra-update wait" to have each restarted as it empties. The replaced file is kept as
+# OpenRA.Game.dll.previous (and the original, the first time, as OpenRA.Game.dll.stock).
+# The tools that come with the build (openra-grab, openra-replay-digest and this script) are
+# refreshed too, next to wherever this script is installed.
+#
+# First time on a machine (the layout of SERVER-INSTALL.md's worked example is the default):
+#   sudo curl -fsSLo /usr/local/bin/openra-update https://raw.githubusercontent.com/enfilade6500/OpenRA-ZeroLag/zerolag/tools/openra-update
+#   sudo chmod 755 /usr/local/bin/openra-update
+#   openra-update zerolag
+#
+# Other layouts: /etc/openra/update.conf may set any of
+#   LIB=/opt/openra/current/usr/lib/openra    the directory holding the server's OpenRA.Game.dll
+#   UNIT=openra-ra@                           what the instances' systemd units are called, up to the instance name
+#   REPO=https://github.com/enfilade6500/OpenRA-ZeroLag.git
+#   STATE=/var/lib/openra-update              this script's own files: the fetched build, the channel followed
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+        exec sudo -- "$0" "$@"
+fi
+
+LIB=/opt/openra/current/usr/lib/openra
+UNIT=openra-ra@
+REPO=https://github.com/enfilade6500/OpenRA-ZeroLag.git
+STATE=/var/lib/openra-update
+CONF=${OPENRA_UPDATE_CONF:-/etc/openra/update.conf}
+if [ -r "$CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$CONF"
+fi
+
+DLL=$LIB/OpenRA.Game.dll
+SELF=$(command -v -- "$0" || echo "$0")
+BIN=$(cd "$(dirname "$SELF")" && pwd)
+
+die() {
+        echo "openra-update: $*" >&2
+        exit 1
+}
+
+usage() {
+        sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//' >&2
+        exit 2
+}
+
+# The ZeroLag version stamped into a DLL ("stock" for a file that has none).
+stamp_of() {
+        v=$(grep -a -o 'zerolag-v[0-9A-Za-z.+_-]*' "$1" 2>/dev/null | head -n 1 || true)
+        echo "${v:-stock}"
+}
+
+sha_of() {
+        sha256sum "$1" | cut -d' ' -f1
+}
+
+# One line of a BUILD file: build_field <file> <key>
+build_field() {
+        sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+}
+
+# The units of the running instances, one per line.
+units() {
+        systemctl list-units --type=service --state=active --no-legend --plain "${UNIT}*" 2>/dev/null | awk '{print $1}'
+}
+
+# The process of a unit that has the server loaded: the one with OpenRA.Game.dll mapped, else the unit's main process.
+server_pid() {
+        cg=$(systemctl show -p ControlGroup --value "$1" 2>/dev/null || true)
+        pids=
+        if [ -n "$cg" ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ]; then
+                pids=$(cat "/sys/fs/cgroup$cg/cgroup.procs" 2>/dev/null || true)
+        fi
+        main=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+        for p in $pids $main; do
+                if [ "$p" != 0 ] && grep -q 'OpenRA\.Game\.dll' "/proc/$p/maps" 2>/dev/null; then
+                        echo "$p"
+                        return 0
+                fi
+        done
+        [ -n "$main" ] && [ "$main" != 0 ] && [ -d "/proc/$main" ] && echo "$main"
+}
+
+# An argument of a process: arg_of <pid> <Name>  (Name=value on its command line)
+arg_of() {
+        tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | sed -n "s/^$2=//p" | tail -n 1
+}
+
+# When a process started, in seconds since the epoch.
+started_at() {
+        ticks=$(sed 's/.*) //' "/proc/$1/stat" | awk '{print $20}')
+        btime=$(awk '$1 == "btime" {print $2}' /proc/stat)
+        echo $((btime + ticks / $(getconf CLK_TCK)))
+}
+
+# What a process is running: "current" (the installed file), "stale" (a file that has since been replaced: it has
+# the replaced file mapped, or it started before the installed one was put there), or "other" (the OpenRA.Game.dll
+# of some other directory, which is none of this script's business).
+state_of() {
+        real=$(readlink -f "$DLL")
+        mapped=$(sed -n 's/^[^/]*\(\/.*OpenRA\.Game\.dll.*\)$/\1/p' "/proc/$1/maps" 2>/dev/null | head -n 1)
+        case $mapped in
+                "$real (deleted)")
+                        echo stale
+                        return
+                        ;;
+                "$real" | '') ;;
+                *)
+                        echo other
+                        return
+                        ;;
+        esac
+        if [ "$(started_at "$1")" -lt "$(stat -c %Z "$real")" ]; then
+                echo stale
+        else
+                echo current
+        fi
+}
+
+# Established TCP connections to a local port: everyone in that instance's lobby or game.
+connected_to() {
+        awk -v p="$(printf '%04X' "$1")" '$4 == "01" && toupper(substr($2, length($2) - 3)) == p' \
+                /proc/net/tcp /proc/net/tcp6 2>/dev/null | wc -l
+}
+
+# Goes through the running instances. $1 = "show": only report. $1 = "restart": restart the stale ones nobody is
+# connected to. Prints a line per instance and sets STALE to the number still running an older file afterwards.
+STALE=0
+QUIET=
+each_instance() {
+        STALE=0
+        found=0
+        for unit in $(units); do
+                found=1
+                pid=$(server_pid "$unit" || true)
+                if [ -z "$pid" ]; then
+                        printf '  %-22s %s\n' "${unit%.service}" "no process found"
+                        continue
+                fi
+
+                port=$(arg_of "$pid" 'Server\.ListenPort')
+                if [ -z "$port" ]; then
+                        port=$(echo "$unit" | sed -n 's/.*@\([0-9][0-9]*\)\.service$/\1/p')
+                fi
+                support=$(arg_of "$pid" 'Engine\.SupportDir')
+                running=
+                if [ -n "$support" ]; then
+                        running=$(grep -a -m 1 -o 'ZeroLag zerolag[^ ]*' "$support/Logs/dedicated-server.log" 2>/dev/null | cut -d' ' -f2 || true)
+                fi
+                if [ -n "$port" ]; then
+                        n=$(connected_to "$port")
+                        who="$n connected"
+                        [ "$n" -eq 0 ] && who="nobody connected"
+                else
+                        n=1
+                        who="port unknown"
+                fi
+
+                state=$(state_of "$pid")
+                if [ "$state" = current ]; then
+                        what="up to date"
+                elif [ "$state" = other ]; then
+                        what="runs another install, not $LIB"
+                elif [ "$1" = restart ] && [ "$n" -eq 0 ]; then
+                        # 9>&-: the lock stays with this script, not with anything the restart starts
+                        if systemctl restart "$unit" 9>&-; then
+                                what="restarted"
+                        else
+                                what="RESTART FAILED"
+                                STALE=$((STALE + 1))
+                        fi
+                else
+                        what="still on the older file"
+                        [ "$1" = restart ] && what="in use, left running on the older file"
+                        STALE=$((STALE + 1))
+                fi
+
+                # While waiting, only what changes is worth a line
+                if [ -z "$QUIET" ] || [ "$what" = restarted ] || [ "$what" = "RESTART FAILED" ]; then
+                        printf '  %-22s port %-6s %-32s %-18s %s\n' "${unit%.service}" "${port:-?}" "${running:-version unknown}" "$who" "$what"
+                fi
+        done
+
+        if [ "$found" -eq 0 ] && [ -z "$QUIET" ]; then
+                echo "  no running units named ${UNIT}*"
+        fi
+}
+
+later() {
+        if [ "$STALE" -gt 0 ]; then
+                echo "$STALE still on the older file. \"openra-update restart\" once they are free, or \"openra-update wait\" to restart each as it empties."
+        fi
+}
+
+describe_installed() {
+        [ -f "$DLL" ] || die "$DLL not found (set LIB in $CONF)"
+        v=$(stamp_of "$DLL")
+        if [ "$v" = stock ]; then
+                echo "Installed: stock OpenRA (no ZeroLag)"
+        elif [ -f "$STATE/installed" ] && [ "$(build_field "$STATE/installed" sha256)" = "$(sha_of "$DLL")" ]; then
+                echo "Installed: $v (commit $(build_field "$STATE/installed" commit | cut -c1-8), built $(build_field "$STATE/installed" built), channel $(build_field "$STATE/installed" branch))"
+        else
+                echo "Installed: $v"
+        fi
+}
+
+# Renames a copy of $1 into place as $2, with the owner and mode of $3 (never writes into a file a server has mapped).
+put() {
+        cp "$1" "$2.new"
+        chown --reference="$3" "$2.new" 2>/dev/null || true
+        chmod --reference="$3" "$2.new" 2>/dev/null || chmod 644 "$2.new"
+        mv -f "$2.new" "$2"
+}
+
+fetch() {
+        command -v git >/dev/null 2>&1 || die "git is not installed (apt-get install git)"
+        mkdir -p "$STATE"
+        [ -d "$STATE/repo" ] || git init -q "$STATE/repo"
+        if ! git -C "$STATE/repo" fetch -q --depth 1 --no-tags "$REPO" "+refs/heads/build/$CHANNEL:refs/builds/$CHANNEL" 2>"$STATE/fetch.err"; then
+                echo "openra-update: could not fetch channel \"$CHANNEL\" (branch build/$CHANNEL of $REPO):" >&2
+                sed 's/^/  /' "$STATE/fetch.err" >&2
+                echo "Channels with builds: $(channels | tr '\n' ' ')" >&2
+                exit 1
+        fi
+        rm -rf "$STATE/new"
+        mkdir -p "$STATE/new"
+        git -C "$STATE/repo" archive "refs/builds/$CHANNEL" | tar -x -C "$STATE/new"
+        git -C "$STATE/repo" gc -q --prune=now 2>/dev/null || true
+        [ -f "$STATE/new/OpenRA.Game.dll" ] && [ -f "$STATE/new/OpenRA.Game.dll.sha256" ] && [ -f "$STATE/new/BUILD" ] \
+                || die "branch build/$CHANNEL does not hold a build (OpenRA.Game.dll, its .sha256 and BUILD)"
+        (cd "$STATE/new" && sha256sum -c --status OpenRA.Game.dll.sha256) \
+                || die "the fetched OpenRA.Game.dll does not match its SHA-256; nothing was changed"
+}
+
+channels() {
+        git ls-remote --heads "$REPO" 'refs/heads/build/*' 2>/dev/null | sed -n 's|.*refs/heads/build/||p'
+}
+
+update() {
+        fetch
+        new=$STATE/new
+        version=$(build_field "$new/BUILD" version)
+        echo "Channel $CHANNEL: $version (commit $(build_field "$new/BUILD" commit | cut -c1-8), built $(build_field "$new/BUILD" built))"
+        describe_installed
+
+        # The build is for one OpenRA release; the server's own VERSION file says which it is
+        for=$(build_field "$new/BUILD" for)
+        if [ -n "$for" ] && [ -f "$LIB/VERSION" ] && [ "$(cat "$LIB/VERSION")" != "$for" ]; then
+                die "this build is for OpenRA $for, and $LIB holds $(cat "$LIB/VERSION"); nothing was changed"
+        fi
+
+        if [ "$(sha_of "$new/OpenRA.Game.dll")" = "$(sha_of "$DLL")" ]; then
+                echo "That build is already installed."
+        else
+                if [ ! -f "$DLL.stock" ] && [ "$(stamp_of "$DLL")" = stock ]; then
+                        put "$DLL" "$DLL.stock" "$DLL"
+                        echo "Kept the original as OpenRA.Game.dll.stock."
+                fi
+                put "$DLL" "$DLL.previous" "$DLL"
+                put "$new/OpenRA.Game.dll" "$DLL" "$DLL.previous"
+                echo "Installed $version; the file it replaced is OpenRA.Game.dll.previous."
+        fi
+
+        {
+                cat "$new/BUILD"
+                echo "sha256=$(sha_of "$DLL")"
+        } > "$STATE/installed"
+        echo "$CHANNEL" > "$STATE/channel"
+
+        # The tools that come with the build, next to this script
+        for tool in openra-grab openra-replay-digest openra-update; do
+                if [ -f "$new/tools/$tool" ] && ! cmp -s "$new/tools/$tool" "$BIN/$tool"; then
+                        did=Updated
+                        [ -e "$BIN/$tool" ] || did=Installed
+                        cp "$new/tools/$tool" "$BIN/$tool.new" && chmod 755 "$BIN/$tool.new" && mv -f "$BIN/$tool.new" "$BIN/$tool"
+                        echo "$did $BIN/$tool."
+                fi
+        done
+
+        each_instance restart
+        later
+}
+
+rollback() {
+        [ -f "$DLL.previous" ] || die "there is no OpenRA.Game.dll.previous to go back to"
+        was=$(stamp_of "$DLL")
+        cp -p "$DLL" "$DLL.swap"
+        put "$DLL.previous" "$DLL" "$DLL.swap"
+        mv -f "$DLL.swap" "$DLL.previous"
+        rm -f "$STATE/installed"
+        echo "Installed $(stamp_of "$DLL") again; $was is now OpenRA.Game.dll.previous."
+        each_instance restart
+        later
+}
+
+mkdir -p "$STATE"
+if command -v flock >/dev/null 2>&1; then
+        exec 9>"$STATE/lock"
+        flock -n 9 || die "another openra-update is running"
+fi
+
+CHANNEL=${CHANNEL:-$(cat "$STATE/channel" 2>/dev/null || true)}
+
+case ${1:-} in
+        -h | --help | help)
+                usage
+                ;;
+        status)
+                describe_installed
+                [ -n "$CHANNEL" ] && echo "Following channel $CHANNEL."
+                each_instance show
+                ;;
+        restart)
+                each_instance restart
+                later
+                ;;
+        wait)
+                each_instance restart
+                if [ "$STALE" -gt 0 ]; then
+                        echo "Waiting for the $STALE in use; checking every ${OPENRA_UPDATE_POLL:-20} s (Ctrl-C stops the waiting and loses nothing)."
+                        QUIET=1
+                        while [ "$STALE" -gt 0 ]; do
+                                sleep "${OPENRA_UPDATE_POLL:-20}"
+                                each_instance restart
+                        done
+                fi
+                echo "Every instance is on the installed file."
+                ;;
+        rollback)
+                rollback
+                ;;
+        channels)
+                channels
+                ;;
+        '')
+                [ -n "$CHANNEL" ] || die "which channel? e.g. \"openra-update zerolag\" for the released version; \"openra-update channels\" lists them"
+                update
+                ;;
+        *)
+                case $1 in
+                        *[!A-Za-z0-9._-]*) usage ;;
+                esac
+                [ $# -eq 1 ] || usage
+                CHANNEL=$1
+                update
+                ;;
+esac

@@ -4,6 +4,9 @@ ZeroLag replaces one file of an OpenRA **release-20250330** dedicated server:
 `OpenRA.Game.dll`. Players need nothing and notice nothing except that the game no longer
 freezes for everyone when one player lags.
 
+On Linux under systemd, `tools/openra-update` does all of the steps below, and every later
+update, with one command: see "Updating with one command" in the worked example further down.
+
 ## 1. Get the file
 
 Download `OpenRA.Game.dll` and `OpenRA.Game.dll.sha256` from the
@@ -161,7 +164,55 @@ ExecStartPre=/bin/sh -c 'L=/var/lib/openra/%i/Logs; A=$L/archive/$(date +%%F-%%H
 (`zerolag-pace.log` is only there with `Server.PaceLog=True`; listing it keeps it with the
 rest instead of losing it.)
 
-Installing or updating ZeroLag on this layout:
+### Updating with one command
+
+`tools/openra-update` installs and updates ZeroLag on this layout and fetches the build
+itself, with git, so there is nothing to download or copy between machines:
+
+```sh
+# once per machine
+sudo curl -fsSLo /usr/local/bin/openra-update https://raw.githubusercontent.com/enfilade6500/OpenRA-ZeroLag/zerolag/tools/openra-update
+sudo chmod 755 /usr/local/bin/openra-update
+
+openra-update zerolag     # follow the released version and install its newest build now
+openra-update             # from then on: update to the newest build of the channel followed
+openra-update status      # what is installed, what each instance runs, who is connected
+```
+
+A channel is a branch of the repository: `zerolag` is the released version, `v1.6` and the like
+are versions in testing (`openra-update channels` lists those that have builds). GitHub builds
+`OpenRA.Game.dll` on every push to such a branch and publishes it as the one commit of branch
+`build/<channel>`, with its SHA-256, a `BUILD` file saying what it is, and the tools; that
+commit is what the script fetches. It then does what the manual steps below do:
+
+- It checks the hash, and that the build is for the OpenRA release in the install directory.
+- It keeps the file it replaces as `OpenRA.Game.dll.previous` (and the original, the first
+  time, as `OpenRA.Game.dll.stock`) and renames the new one into place. Running instances keep
+  the old file until they restart, so a game in progress is not touched.
+- It restarts each instance that nobody is connected to: no one in its lobby, no one in a
+  game. An instance in use is left running and reported.
+- It refreshes `openra-grab`, `openra-replay-digest` and itself from the same build.
+
+```
+$ openra-update
+Channel v1.6: zerolag-v1.6-dev24-g1a2b3c4 (commit 1a2b3c4d, built 2026-12-13T01:10:44Z)
+Installed: zerolag-v1.6-dev22-g295fa43 (commit 295fa437, built 2026-12-12T23:02:10Z, channel v1.6)
+Installed zerolag-v1.6-dev24-g1a2b3c4; the file it replaced is OpenRA.Game.dll.previous.
+  openra-ra@1234         port 1234   zerolag-v1.6-dev22-g295fa43      nobody connected   restarted
+  openra-ra@1235         port 1235   zerolag-v1.6-dev22-g295fa43      9 connected        in use, left running on the older file
+  openra-ra@1236         port 1236   zerolag-v1.6-dev22-g295fa43      nobody connected   restarted
+1 still on the older file. "openra-update restart" once they are free, or "openra-update wait" to restart each as it empties.
+```
+
+`openra-update restart` restarts the ones that have emptied since; `openra-update wait` keeps
+checking every 20 s and restarts each as it empties, until none is left. `openra-update
+rollback` puts the previous file back (and, run again, the newer one). For another layout,
+`/etc/openra/update.conf` sets `LIB=` (the directory with the server's `OpenRA.Game.dll`),
+`UNIT=` (the units' name up to the instance, default `openra-ra@`), `REPO=` or `STATE=`.
+
+### Updating by hand
+
+Installing or updating ZeroLag on this layout without the script:
 
 ```sh
 mkdir zerolag && cd zerolag        # a fresh directory, so an old .sha256 can't be picked up
@@ -186,6 +237,8 @@ tools in `tools/` collect what is worth looking at:
 sudo install -m 755 tools/openra-grab        /usr/local/bin/openra-grab
 sudo install -m 755 tools/replay-digest.py   /usr/local/bin/openra-replay-digest
 ```
+
+(`openra-update` installs both and keeps them current.)
 
 `openra-grab` writes one `.tgz` to your home directory with every instance's `Logs/` and, for
 the games, a digest of each replay (`openra-grab 6` for the past six hours, `openra-grab` for

@@ -346,6 +346,15 @@ grep -E "Netcode:|Slowing|too slow|caught up|full speed|behind|dropped out|buffe
   `Server.ReportServerSpeed=admins` (or `on`) lets `!speed` tell the lobby admin (or everyone)
   the same; off by default.
 
+A server that is running but missing from the server list is a different matter from all of
+the above: its pings to the master server are failing (`grep "Master server"` in the log, and
+look for exceptions naming `master.openra.net`). The stock server has one way of staying
+there: a connection to the master server that is accepted and then never answered or closed
+has no time limit, the runtime waits for it instead of opening another, and every later ping
+of that process times out until it is restarted, while the other instances on the same
+machine stay listed. Since v1.6 such a connection is given up after 15 seconds and the next
+ping opens a new one.
+
 Note that the stock server truncates `dedicated-server.log` every time the process starts;
 copy it, or rotate it from your service manager, if you want to keep it. Server-side replays
 (`Replays/`) accumulate and are the most useful thing to keep alongside the log: they record

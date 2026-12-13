@@ -174,6 +174,12 @@ dotnet out/NetHarness.dll --host example.org --port 1234 --scenario crewspec --p
 - `src/SchedulerTests.cs` + `tools/run-tests.sh` — the FrameScheduler / announcer unit
   tests as a standalone program, for machines without NUnit. The same assertions live in
   `OpenRA.Test/FrameSchedulerTest.cs` and run under `make tests`.
+- `http-probe/HttpProbe.cs` + `tools/run-http-probe.sh` — does the server's HTTP code (the
+  master-server ping, the player database, the map repository) recover after the far end went
+  quiet? The probe stands in for the far end, accepts connections and says nothing, then
+  behaves again, and counts the answers. It runs on the release's own .NET runtime, where the
+  stock `OpenRA.Game.dll` never recovers (`WEDGED`, exit code 1) and v1.6 does within 15
+  seconds: `tools/run-http-probe.sh <release usr/lib/openra> <OpenRA.Game.dll>`.
 - `tools/build-game.sh` — compiles `OpenRA.Game.dll` with `csc` directly against the
   release's dependency DLLs and the .NET 6 reference assemblies, for a machine without
   NuGet access. Prefer `make` when you can.
